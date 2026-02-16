@@ -1,8 +1,12 @@
 \ ============================================================
 \ World-Secure: Bot Arena for Megapad-64 / KDOS
 \ ============================================================
-\ Prototype — runs on current KDOS (major cores only).
-\ Bots execute as regular Forth words (not sandboxed).
+\ 16-core heterogeneous SoC:
+\   Full cores 0–3: simulation, TUI, network
+\   Micro-cluster 0 (cores 4–7): bot execution (via UCORE-RUN)
+\
+\ Tile-heavy data (grid, bot-state, observations) in HBW memory.
+\ Operational data (event log, receipts, PRNG) in Bank 0.
 \
 \ Load via:  S" arena.f" FSLOAD
 \ Run:       ARENA-DEMO
@@ -18,11 +22,14 @@
 32      CONSTANT GRID-H        \ grid height
 1024    CONSTANT GRID-CELLS    \ W × H
 4       CONSTANT MAX-BOTS
-16      CONSTANT BOT-REC       \ bytes per bot
-64      CONSTANT OBS-SIZE      \ observation = 1 tile
-2       CONSTANT ACT-SIZE      \ action = 2 bytes
+16      CONSTANT BOT-REC       \ bytes per bot record
+64      CONSTANT OBS-SIZE      \ observation = 1 tile (64 bytes)
+2       CONSTANT ACT-SIZE      \ action = 2 bytes (code + param)
 3600    CONSTANT DEFAULT-TICKS
 60      CONSTANT CKPT-INTERVAL \ checkpoint every N ticks
+16      CONSTANT MAX-PROJS     \ max simultaneous projectiles
+8       CONSTANT PROJ-REC      \ bytes per projectile record
+4096    CONSTANT BOT-BUDGET    \ micro-core cycle budget per tick
 
 \ Action codes
 0 CONSTANT ACT-WAIT
@@ -40,7 +47,7 @@
 11 CONSTANT CELL-HP
 12 CONSTANT CELL-EP
 
-\ Bot-state field offsets
+\ Bot-state field offsets (16 bytes per bot)
 0 CONSTANT BS.X
 1 CONSTANT BS.Y
 2 CONSTANT BS.HEADING
@@ -54,7 +61,16 @@
 12 CONSTANT BS.COMPUTE    \ u16
 14 CONSTANT BS.MEMUSED    \ u16
 
-\ Observation field offsets
+\ Projectile record offsets (8 bytes per projectile)
+0 CONSTANT PJ.X
+1 CONSTANT PJ.Y
+2 CONSTANT PJ.HEADING
+3 CONSTANT PJ.POWER
+4 CONSTANT PJ.OWNER
+5 CONSTANT PJ.TTL         \ ticks remaining
+6 CONSTANT PJ.ACTIVE      \ 1=active 0=inactive
+
+\ Observation field offsets (64 bytes)
 0  CONSTANT OB.VIEW        \ 25 bytes: 5×5 local grid
 25 CONSTANT OB.HEALTH
 26 CONSTANT OB.ENERGY
@@ -70,7 +86,7 @@
 56 CONSTANT OB.COMP-LEFT   \ u16
 58 CONSTANT OB.RESERVED    \ 6 bytes pad
 
-\ Spinlock assignments (arena-specific; 0-3+7 reserved by KDOS)
+\ Spinlock assignments (4–6 are arena; 0–3 + 7 reserved by KDOS)
 4 CONSTANT ARENA-LOCK
 5 CONSTANT LOG-LOCK
 6 CONSTANT ACTION-LOCK
@@ -90,30 +106,67 @@ CREATE DIR-DX  0 C, 1 C, 1 C, 1 C, 0 C, -1 C, -1 C, -1 C,
 CREATE DIR-DY  -1 C, -1 C, 0 C, 1 C, 1 C, 1 C, 0 C, -1 C,
 
 \ ------------------------------------------------------------
-\ §2  Buffers (KDOS Buffer Subsystem)
+\ §2  Buffers
 \ ------------------------------------------------------------
+\ Tile-accelerated data goes in HBW (Banks 1–3).
+\ Operational data stays in regular BUFFER (Bank 0).
 
-0 1 GRID-CELLS BUFFER arena-grid      \ 32×32 cells
-0 1 64         BUFFER bot-state       \ 4×16B = 1 tile
-0 1 OBS-SIZE   BUFFER obs-0           \ observation buffers
-0 1 OBS-SIZE   BUFFER obs-1
-0 1 OBS-SIZE   BUFFER obs-2
-0 1 OBS-SIZE   BUFFER obs-3
-0 1 8          BUFFER action-buf      \ 4×2B actions (padded to 8)
-0 1 4096       BUFFER event-log       \ 512 × 8-byte entries
-0 1 256        BUFFER match-receipt
-0 1 128        BUFFER ckpt-buf        \ checkpoint scratch
+\ --- HBW allocations (tile-accelerated) ---
+VARIABLE hbw-grid          \ → GRID-CELLS bytes
+VARIABLE hbw-bots          \ → MAX-BOTS × BOT-REC bytes
+VARIABLE hbw-obs           \ → MAX-BOTS × OBS-SIZE bytes
+
+\ Fallback for emulator / non-HBW environments
+CREATE grid-fb   GRID-CELLS ALLOT
+CREATE bots-fb   MAX-BOTS BOT-REC * ALLOT
+CREATE obs-fb    MAX-BOTS OBS-SIZE * ALLOT
+
+VARIABLE hbw-ok  0 hbw-ok !   \ 1 if HBW allocated successfully
+
+: HBW-INIT  ( -- )
+  \ Try high-bandwidth allocation; fall back to regular RAM
+  GRID-CELLS MAX-BOTS BOT-REC * + MAX-BOTS OBS-SIZE * +
+  HBW-FREE-BYTES OVER >= IF
+    DROP
+    GRID-CELLS        HBW-ALLOC DUP 0= IF DROP grid-fb ELSE NIP THEN hbw-grid !
+    MAX-BOTS BOT-REC * HBW-ALLOC DUP 0= IF DROP bots-fb ELSE NIP THEN hbw-bots !
+    MAX-BOTS OBS-SIZE * HBW-ALLOC DUP 0= IF DROP obs-fb ELSE NIP THEN hbw-obs !
+    1 hbw-ok !
+  ELSE
+    DROP
+    grid-fb hbw-grid !
+    bots-fb hbw-bots !
+    obs-fb  hbw-obs  !
+  THEN ;
+
+: GRID-DATA  ( -- addr )  hbw-grid @ ;
+: BOTS-DATA  ( -- addr )  hbw-bots @ ;
+: OBS-DATA   ( -- addr )  hbw-obs  @ ;
+
+\ --- Regular buffers (Bank 0) ---
+0 1 8     BUFFER action-buf     \ 4×2B actions (padded to 8)
+0 1 4096  BUFFER event-log      \ 512 × 8-byte entries
+0 1 256   BUFFER match-receipt
+0 1 128   BUFFER ckpt-buf       \ checkpoint scratch
 
 \ PRNG state + seed
-0 1 32         BUFFER prng-state      \ xoshiro256** : 4 × u64
-0 1 32         BUFFER match-seed      \ TRNG seed
-0 1 32         BUFFER seed-commit     \ SHA-3 commitment
+0 1 32    BUFFER prng-state     \ xoshiro256** : 4 × u64
+0 1 32    BUFFER match-seed     \ TRNG seed
+0 1 32    BUFFER seed-commit    \ SHA-3 commitment
 
-\ Observation buffer table (for indexed access)
-CREATE OBS-TABLE
-  obs-0 ,  obs-1 ,  obs-2 ,  obs-3 ,
+\ Projectile table (in regular RAM — 128 bytes total)
+CREATE proj-table  MAX-PROJS PROJ-REC * ALLOT
 
-: OBS-BUF  ( bot# -- desc )  CELLS OBS-TABLE + @ ;
+\ Scan flags per bot (set by SCAN action, consumed by obs gen)
+CREATE scan-flags  MAX-BOTS ALLOT
+
+\ Observation buffer index
+: OBS-ADDR  ( bot# -- addr )  OBS-SIZE *  OBS-DATA + ;
+
+\ Initialize fallback pointers (called at load time before HBW-INIT)
+grid-fb hbw-grid !
+bots-fb hbw-bots !
+obs-fb  hbw-obs  !
 
 \ ------------------------------------------------------------
 \ §3  xoshiro256** PRNG
@@ -152,19 +205,16 @@ CREATE OBS-TABLE
 
 \ Seed the PRNG from match-seed via SHA-3 domain separation
 : PRNG-SEED  ( -- )
-  \ s[0..1] = SHA-3( seed || "xoshiro-init-0" )
-  \ s[2..3] = SHA-3( seed || "xoshiro-init-1" )
-  \ Simplified: hash the seed twice with different extra bytes
   SHA3-INIT
   match-seed B.DATA 32 SHA3-UPDATE
-  0 prng-state B.DATA !           \ domain byte 0
+  0 prng-state B.DATA !
   prng-state B.DATA 1 SHA3-UPDATE
-  prng-state B.DATA SHA3-FINAL    \ writes 32 bytes → s[0], s[1] (first 16)
+  prng-state B.DATA SHA3-FINAL
   SHA3-INIT
   match-seed B.DATA 32 SHA3-UPDATE
-  1 prng-state B.DATA !           \ domain byte 1
+  1 prng-state B.DATA !
   prng-state B.DATA 1 SHA3-UPDATE
-  prng-state B.DATA 16 + SHA3-FINAL  \ → s[2], s[3]
+  prng-state B.DATA 16 + SHA3-FINAL
 ;
 
 \ ------------------------------------------------------------
@@ -183,7 +233,6 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
   0 log-head !  0 log-count !
   log-hash 32 ERASE ;
 
-\ Event packing with SHA-3 hash chain:
 : LOG-EVENT  ( tick bot# type data -- )
   log-head @  LOG-ENTRY-ADDR  >R
   R@ 4 + !              \ data → +4
@@ -205,7 +254,7 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
 \ ------------------------------------------------------------
 
 : GRID-ADDR  ( x y -- addr )
-  GRID-W *  +  arena-grid B.DATA + ;
+  GRID-W *  +  GRID-DATA + ;
 
 : GRID@  ( x y -- cell )  GRID-ADDR C@ ;
 : GRID!  ( cell x y -- )  GRID-ADDR C! ;
@@ -213,7 +262,7 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
 : WRAP-X  ( x -- x' )  GRID-W MOD  DUP 0< IF GRID-W + THEN ;
 : WRAP-Y  ( y -- y' )  GRID-H MOD  DUP 0< IF GRID-H + THEN ;
 
-: GRID-CLEAR  ( -- )  arena-grid B.ZERO ;
+: GRID-CLEAR  ( -- )  GRID-DATA GRID-CELLS ERASE ;
 
 \ Place random walls (density ~ 10%)
 : PLACE-WALLS  ( -- )
@@ -236,7 +285,7 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
 \ §6  Bot State Helpers
 \ ------------------------------------------------------------
 
-: BOT-ADDR  ( bot# -- addr )  BOT-REC *  bot-state B.DATA + ;
+: BOT-ADDR  ( bot# -- addr )  BOT-REC *  BOTS-DATA + ;
 
 : BOT-X@       ( bot# -- x )       BOT-ADDR BS.X + C@ ;
 : BOT-Y@       ( bot# -- y )       BOT-ADDR BS.Y + C@ ;
@@ -282,7 +331,119 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
   R> DROP ;
 
 \ ------------------------------------------------------------
-\ §7  Observation Generation
+\ §7  Projectile System
+\ ------------------------------------------------------------
+
+: PROJ-ADDR  ( idx -- addr )  PROJ-REC *  proj-table + ;
+
+: PROJ-X@       ( idx -- x )     PROJ-ADDR PJ.X + C@ ;
+: PROJ-Y@       ( idx -- y )     PROJ-ADDR PJ.Y + C@ ;
+: PROJ-HDG@     ( idx -- h )     PROJ-ADDR PJ.HEADING + C@ ;
+: PROJ-POWER@   ( idx -- p )     PROJ-ADDR PJ.POWER + C@ ;
+: PROJ-OWNER@   ( idx -- o )     PROJ-ADDR PJ.OWNER + C@ ;
+: PROJ-TTL@     ( idx -- ttl )   PROJ-ADDR PJ.TTL + C@ ;
+: PROJ-ACTIVE?  ( idx -- flag )  PROJ-ADDR PJ.ACTIVE + C@ 0<> ;
+
+: PROJ-X!       ( x idx -- )     PROJ-ADDR PJ.X + C! ;
+: PROJ-Y!       ( y idx -- )     PROJ-ADDR PJ.Y + C! ;
+: PROJ-HDG!     ( h idx -- )     PROJ-ADDR PJ.HEADING + C! ;
+: PROJ-POWER!   ( p idx -- )     PROJ-ADDR PJ.POWER + C! ;
+: PROJ-OWNER!   ( o idx -- )     PROJ-ADDR PJ.OWNER + C! ;
+: PROJ-TTL!     ( ttl idx -- )   PROJ-ADDR PJ.TTL + C! ;
+
+: PROJ-ACTIVATE   ( idx -- )  1 SWAP PROJ-ADDR PJ.ACTIVE + C! ;
+: PROJ-DEACTIVATE ( idx -- )  0 SWAP PROJ-ADDR PJ.ACTIVE + C! ;
+
+: PROJS-CLEAR  ( -- )  proj-table MAX-PROJS PROJ-REC * ERASE ;
+
+\ Find a free projectile slot
+: PROJ-FIND-FREE  ( -- idx | -1 )
+  MAX-PROJS 0 DO
+    I PROJ-ACTIVE? 0= IF  I  UNLOOP EXIT  THEN
+  LOOP  -1 ;
+
+\ Spawn a projectile
+VARIABLE spawn-slot
+: PROJ-SPAWN  ( x y heading power owner -- flag )
+  PROJ-FIND-FREE DUP -1 = IF
+    DROP 2DROP 2DROP FALSE EXIT
+  THEN
+  spawn-slot !
+  spawn-slot @ PROJ-OWNER!
+  spawn-slot @ PROJ-POWER!
+  spawn-slot @ PROJ-HDG!
+  spawn-slot @ PROJ-Y!
+  spawn-slot @ PROJ-X!
+  16 spawn-slot @ PROJ-TTL!     \ 16-tick lifetime
+  spawn-slot @ PROJ-ACTIVATE
+  TRUE ;
+
+\ Count active projectiles
+: PROJ-COUNT  ( -- n )
+  0  MAX-PROJS 0 DO  I PROJ-ACTIVE? IF 1+ THEN  LOOP ;
+
+\ Find which bot (if any) is at position (x y)
+: BOT-AT?  ( x y -- bot# | -1 )
+  MAX-BOTS 0 DO
+    I BOT-ALIVE? IF
+      OVER I BOT-X@ =  OVER I BOT-Y@ = AND IF
+        2DROP I  UNLOOP EXIT
+      THEN
+    THEN
+  LOOP  2DROP -1 ;
+
+\ ------------------------------------------------------------
+\ §8  Distance & Direction Helpers (wrapping-aware)
+\ ------------------------------------------------------------
+
+\ Absolute wrapped distance on one axis
+: WRAP-ABS-DIST  ( a b size -- dist )
+  >R  -  ABS  DUP  R> OVER -  MIN ;
+
+\ Chebyshev distance on wrapping grid
+: CHEB-DIST  ( x1 y1 x2 y2 -- dist )
+  ROT  GRID-H WRAP-ABS-DIST >R
+  GRID-W WRAP-ABS-DIST  R> MAX ;
+
+\ Signed wrapped delta (shortest-path direction, from → to)
+VARIABLE wsd-sz
+: WRAP-SDELTA  ( from to size -- delta )
+  wsd-sz !
+  SWAP -
+  BEGIN DUP wsd-sz @ 2/ >  WHILE wsd-sz @ -  REPEAT
+  BEGIN DUP wsd-sz @ 2/ NEGATE <  WHILE wsd-sz @ +  REPEAT ;
+
+\ Sign of a number
+: SIGN  ( n -- -1|0|1 )
+  DUP 0> IF DROP 1 EXIT THEN
+  0< IF -1 ELSE 0 THEN ;
+
+\ Direction from (x1,y1) to (x2,y2) → heading 0-7
+VARIABLE dir-sx
+VARIABLE dir-sy
+: DIR-TO  ( x1 y1 x2 y2 -- heading )
+  SWAP >R >R                   \ S: x1 y1   R: y2 x2
+  SWAP R>                      \ S: y1 x1 x2   R: y2
+  ROT                          \ S: x1 x2 y1   R: y2
+  >R                           \ S: x1 x2   R: y2 y1
+  GRID-W WRAP-SDELTA SIGN dir-sx !
+  R> R>                        \ S: y1 y2
+  GRID-H WRAP-SDELTA SIGN dir-sy !
+  \ Map (sx, sy) to heading 0-7
+  \ N(0,-1)=0  NE(1,-1)=1  E(1,0)=2  SE(1,1)=3
+  \ S(0,1)=4   SW(-1,1)=5  W(-1,0)=6  NW(-1,-1)=7
+  dir-sx @ 0=  dir-sy @ 0<  AND IF 0 EXIT THEN
+  dir-sx @ 0>  dir-sy @ 0<  AND IF 1 EXIT THEN
+  dir-sx @ 0>  dir-sy @ 0=  AND IF 2 EXIT THEN
+  dir-sx @ 0>  dir-sy @ 0>  AND IF 3 EXIT THEN
+  dir-sx @ 0=  dir-sy @ 0>  AND IF 4 EXIT THEN
+  dir-sx @ 0<  dir-sy @ 0>  AND IF 5 EXIT THEN
+  dir-sx @ 0<  dir-sy @ 0=  AND IF 6 EXIT THEN
+  dir-sx @ 0<  dir-sy @ 0<  AND IF 7 EXIT THEN
+  0 ;  \ same position → default N
+
+\ ------------------------------------------------------------
+\ §9  Observation Generation
 \ ------------------------------------------------------------
 
 : FILL-LOCAL-VIEW  ( bot# obs-addr -- )
@@ -297,8 +458,87 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
   LOOP
   2DROP  R> DROP ;
 
+\ --- Radar: nearest 4 alive bots ---
+\ Scratch arrays for radar computation
+VARIABLE radar-self
+VARIABLE radar-obs
+CREATE radar-dists  16 ALLOT    \ max(MAX-BOTS, MAX-PROJS)
+CREATE radar-hdgs   16 ALLOT
+CREATE radar-used   16 ALLOT
+
+: COMPUTE-BOT-DISTS  ( -- )
+  MAX-BOTS 0 DO
+    I radar-self @ = IF
+      255 radar-dists I + C!
+    ELSE I BOT-ALIVE? 0= IF
+      255 radar-dists I + C!
+    ELSE
+      radar-self @ BOT-X@  radar-self @ BOT-Y@
+      I BOT-X@  I BOT-Y@
+      2OVER 2OVER  CHEB-DIST  radar-dists I + C!
+      DIR-TO                   radar-hdgs  I + C!
+    THEN THEN
+  LOOP ;
+
+: FILL-RADAR  ( bot# obs-addr -- )
+  radar-obs !  radar-self !
+  radar-used MAX-BOTS ERASE
+  COMPUTE-BOT-DISTS
+  4 0 DO                         \ I = radar entry (outer after inner LOOP)
+    255  -1                      \ best-dist best-idx
+    MAX-BOTS 0 DO                \ I = bot (inner), J = entry (outer)
+      radar-used I + C@ 0= IF
+        radar-dists I + C@  2 PICK < IF
+          2DROP  radar-dists I + C@  I
+        THEN
+      THEN
+    LOOP
+    \ S: best-dist best-idx
+    DUP -1 <> IF
+      1 OVER radar-used + C!
+      SWAP  radar-obs @ OB.RADAR + I 2* +  C!
+      radar-hdgs + C@
+      radar-obs @ OB.RADAR + I 2* + 1+  C!
+    ELSE 2DROP THEN
+  LOOP ;
+
+\ --- Projectile Radar: nearest 4 active projectiles ---
+: COMPUTE-PROJ-DISTS  ( -- )
+  MAX-PROJS 0 DO
+    I PROJ-ACTIVE? IF
+      radar-self @ BOT-X@  radar-self @ BOT-Y@
+      I PROJ-X@  I PROJ-Y@
+      2OVER 2OVER  CHEB-DIST  radar-dists I + C!
+      DIR-TO                   radar-hdgs  I + C!
+    ELSE
+      255 radar-dists I + C!
+    THEN
+  LOOP ;
+
+: FILL-PROJ-RADAR  ( bot# obs-addr -- )
+  radar-obs !  radar-self !
+  radar-used MAX-PROJS ERASE
+  COMPUTE-PROJ-DISTS
+  4 0 DO
+    255  -1
+    MAX-PROJS 0 DO
+      radar-used I + C@ 0= IF
+        radar-dists I + C@  2 PICK < IF
+          2DROP  radar-dists I + C@  I
+        THEN
+      THEN
+    LOOP
+    DUP -1 <> IF
+      1 OVER radar-used + C!
+      SWAP  radar-obs @ OB.PROJ-RADAR + I 2* +  C!
+      radar-hdgs + C@
+      radar-obs @ OB.PROJ-RADAR + I 2* + 1+  C!
+    ELSE 2DROP THEN
+  LOOP ;
+
+\ --- Full observation ---
 : GEN-OBS  ( bot# -- )
-  DUP OBS-BUF B.DATA >R   \ R: obs-addr
+  DUP OBS-ADDR >R              \ R: obs-addr
   DUP R@ FILL-LOCAL-VIEW
   DUP BOT-HEALTH@  R@ OB.HEALTH + C!
   DUP BOT-ENERGY@  R@ OB.ENERGY + C!
@@ -306,11 +546,18 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
   DUP BOT-HEADING@ R@ OB.HEADING + C!
   DUP BOT-X@       R@ OB.XY + C!
   DUP BOT-Y@       R@ OB.XY 1+ + C!
-  DROP
   ALIVE-COUNT       R@ OB.ALIVE + C!
-  \ radar + proj-radar: simplified — zero for now
-  R@ OB.RADAR +  16 ERASE
-  R> DROP ;
+  \ Radar — bot and projectile
+  DUP R@ FILL-RADAR
+  DUP R@ FILL-PROJ-RADAR
+  \ Tick info
+  match-tick @     R@ OB.TICK + W!
+  match-max-ticks @ R@ OB.MAXTICK + W!
+  DUP BOT-SCORE@   R@ OB.SCORE + !
+  \ Compute budget remaining (not yet implemented per-core)
+  BOT-BUDGET       R@ OB.COMP-LEFT + W!
+  R> OB.RESERVED + 6 ERASE     \ clear reserved
+;
 
 : GEN-ALL-OBS  ( -- )
   MAX-BOTS 0 DO
@@ -318,13 +565,13 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
   LOOP ;
 
 \ ------------------------------------------------------------
-\ §8  Bot Runtime Vocabulary (for simulated bots)
+\ §10  Bot Runtime & Dispatch
 \ ------------------------------------------------------------
-\ In the prototype, bots are regular Forth words that receive
-\ their bot# on the stack and write to the action buffer.
+\ Bots are dispatched to micro-cores (UCORE-RUN) when available.
+\ Fallback: execute bot words directly on core 0.
 \
 \ Bot word signature:  ( bot# -- )
-\ The bot reads its observation via OBS-BUF and writes its
+\ The bot reads its observation via OBS-ADDR and writes its
 \ action via ACTION!.
 
 : ACTION-ADDR  ( bot# -- addr )  ACT-SIZE *  action-buf B.DATA + ;
@@ -340,43 +587,41 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
 : ACTIONS-CLEAR  ( -- )  action-buf B.ZERO ;
 
 \ Bot-accessible observation words (read from their own obs buffer)
-: B-OBS@       ( off bot# -- byte )  OBS-BUF B.DATA + C@ ;
+: B-OBS@       ( off bot# -- byte )  OBS-ADDR + C@ ;
 : B-HEALTH     ( bot# -- n )  OB.HEALTH SWAP B-OBS@ ;
 : B-ENERGY     ( bot# -- n )  OB.ENERGY SWAP B-OBS@ ;
 : B-CELL       ( dx dy bot# -- cell )
   >R  5 * +  OB.VIEW +  R> B-OBS@ ;
 
-\ ------------------------------------------------------------
-\ §9  Sample Bots
-\ ------------------------------------------------------------
+\ --- Sample Bots ---
 
 \ Random bot: picks a random action each tick
 : BOT-RANDOM  ( bot# -- )
   >R
-  7 PRNG-RANGE                  \ action code 0–6
+  7 PRNG-RANGE
   DUP ACT-FIRE = IF
-    3 PRNG-RANGE 1+             \ power 1–3
+    3 PRNG-RANGE 1+
   ELSE DUP ACT-MOVE = IF
-    2 PRNG-RANGE 1+             \ speed 1–2
+    2 PRNG-RANGE 1+
   ELSE DUP ACT-SHIELD = IF
-    3 PRNG-RANGE 1+             \ strength 1–3
+    3 PRNG-RANGE 1+
   ELSE DUP ACT-SCAN = IF
-    16 PRNG-RANGE 1+            \ range 1–16
+    16 PRNG-RANGE 1+
   ELSE DUP ACT-TURNL = IF
-    7 PRNG-RANGE 1+             \ steps 1–7
+    7 PRNG-RANGE 1+
   ELSE DUP ACT-TURNR = IF
     7 PRNG-RANGE 1+
   ELSE
-    0                           \ param for WAIT
+    0
   THEN THEN THEN THEN THEN THEN
   R> ACTION! ;
 
-\ Aggressive bot: always fires if energy allows, else moves forward
+\ Aggressive bot: fires if energy allows, else moves forward
 : BOT-AGGRO  ( bot# -- )
   DUP B-ENERGY 10 >= IF
-    ACT-FIRE 2 ROT ACTION!     \ fire power 2
+    ACT-FIRE 2 ROT ACTION!
   ELSE
-    ACT-MOVE 1 ROT ACTION!     \ move speed 1
+    ACT-MOVE 1 ROT ACTION!
   THEN ;
 
 \ Cautious bot: shield up if health < 50, else move
@@ -387,90 +632,320 @@ CREATE   log-hash 32 ALLOT   \ running SHA-3 hash (32 bytes)
     ACT-MOVE 1 ROT ACTION!
   THEN ;
 
+\ Hunter bot: scan when energy high, fire if enemy nearby, else move
+: BOT-HUNTER  ( bot# -- )
+  DUP B-ENERGY 40 >= IF
+    \ Check radar for nearby enemy
+    DUP OBS-ADDR OB.RADAR + C@       \ dist of nearest enemy
+    DUP 5 <= SWAP 255 <> AND IF
+      ACT-FIRE 3 ROT ACTION!         \ fire max power at close range
+    ELSE
+      DUP B-ENERGY 45 >= IF
+        ACT-SCAN 16 ROT ACTION!      \ scan for intel
+      ELSE
+        ACT-MOVE 1 ROT ACTION!
+      THEN
+    THEN
+  ELSE
+    DUP B-HEALTH 30 < IF
+      ACT-SHIELD 1 ROT ACTION!
+    ELSE
+      ACT-MOVE 1 ROT ACTION!
+    THEN
+  THEN ;
+
 \ Bot dispatch table
-CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-RANDOM ,
+CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-HUNTER ,
 
-: DISPATCH-BOT  ( bot# -- )
-  DUP CELLS BOT-XTS + @  SWAP  \ ( xt bot# )
-  OVER EXECUTE ;
+: DISPATCH-BOT-LOCAL  ( bot# -- )
+  DUP CELLS BOT-XTS + @  EXECUTE ;
+
+\ --- Micro-core dispatch (KDOS §8.8) ---
+VARIABLE use-ucores  0 use-ucores !
+
+: SETUP-UCORE-SANDBOX  ( bot# core# -- )
+  >R >R
+  R@ OBS-ADDR                    \ lo = observation buffer
+  DUP OBS-SIZE +                 \ hi = lo + 64
+  R> R>                          \ ( lo hi bot# core# )
+  NIP                            \ ( lo hi core# )
+  UCORE-SANDBOX!
+;
+
+: DISPATCH-ALL-BOTS  ( -- )
+  use-ucores @ IF
+    \ Micro-core path: dispatch to cluster 0 (cores 4–7)
+    1 CLUSTER-EN!                    \ enable cluster 0
+    num-bots @ 0 DO
+      I BOT-ALIVE? IF
+        I I 4 + SETUP-UCORE-SANDBOX  \ sandbox obs region
+        BOT-BUDGET I 4 + UCORE-BUDGET!
+        I CELLS BOT-XTS + @  I 4 +  UCORE-RUN
+      THEN
+    LOOP
+    0 CLUSTER-WAIT                   \ wait for cluster 0
+    \ Check for timeouts
+    num-bots @ 0 DO
+      I BOT-ALIVE? IF
+        I 4 + UCORE-STATUS 2 = IF   \ status 2 = timeout
+          ACT-WAIT 0 I ACTION!       \ forced WAIT
+          2 I BOT-STATUS!            \ mark timeout
+        THEN
+      THEN
+    LOOP
+  ELSE
+    \ Fallback: direct execution on core 0
+    num-bots @ 0 DO
+      I BOT-ALIVE? IF  I DISPATCH-BOT-LOCAL  THEN
+    LOOP
+  THEN ;
 
 \ ------------------------------------------------------------
-\ §10  Action Resolution
+\ §11  Damage System
 \ ------------------------------------------------------------
+\ Shield absorbs damage first.  Remainder hits health.
+\ Returns TRUE if bot was killed.
+
+VARIABLE dmg-target
+VARIABLE dmg-attacker
+VARIABLE dmg-tick
+
+: APPLY-DAMAGE  ( dmg bot# attacker tick -- killed? )
+  dmg-tick !  dmg-attacker !  dmg-target !
+  \ Shield absorption
+  dmg-target @ BOT-SHIELD@            \ ( dmg shield )
+  OVER MIN                            \ ( dmg absorbed )
+  dmg-target @ BOT-SHIELD@ OVER - 0 MAX
+  dmg-target @ BOT-SHIELD!            \ update shield
+  -                                   \ ( remaining = dmg - absorbed )
+  DUP 0> IF
+    dmg-target @ DUP BOT-HEALTH@ ROT - 0 MAX SWAP BOT-HEALTH!
+    \ Log damage event
+    dmg-tick @ dmg-target @ EVT-DAMAGE 0 LOG-EVENT
+    dmg-target @ BOT-HEALTH@ 0= IF
+      \ Bot killed
+      1 dmg-target @ BOT-STATUS!
+      dmg-target @ DUP BOT-X@ SWAP BOT-Y@
+      CELL-EMPTY -ROT GRID!
+      dmg-tick @ dmg-target @ EVT-KILL 0 LOG-EVENT
+      \ Award kill credit to attacker
+      dmg-attacker @ BOT-ALIVE? IF
+        dmg-attacker @ DUP BOT-KILLS@ 1+ SWAP BOT-KILLS!
+        dmg-attacker @ DUP BOT-SCORE@ 100 + SWAP BOT-SCORE!
+      THEN
+      TRUE
+    ELSE FALSE THEN
+  ELSE DROP FALSE THEN ;
+
+\ Award damage-dealt points to the attacker
+: SCORE-DAMAGE  ( dmg attacker -- )
+  DUP BOT-ALIVE? IF
+    DUP BOT-SCORE@ ROT + SWAP BOT-SCORE!
+  ELSE 2DROP THEN ;
+
+\ ------------------------------------------------------------
+\ §12  Projectile Advancement
+\ ------------------------------------------------------------
+\ Each tick, active projectiles move one cell along their heading.
+\ Collisions: wall → destroy; bot → apply damage; else → move.
+
+VARIABLE adv-proj
+VARIABLE adv-tick
+
+: ADV-CLEAR-OLD  ( -- )
+  \ Remove projectile marker from old grid cell (if present)
+  adv-proj @ PROJ-X@  adv-proj @ PROJ-Y@  GRID@
+  CELL-PROJ = IF
+    CELL-EMPTY  adv-proj @ PROJ-X@  adv-proj @ PROJ-Y@  GRID!
+  THEN ;
+
+: ADVANCE-ONE-PROJ  ( proj# tick -- )
+  adv-tick !  adv-proj !
+  adv-proj @ PROJ-ACTIVE? 0= IF EXIT THEN
+  \ Decrease TTL
+  adv-proj @ PROJ-TTL@ 1-
+  DUP 0<= IF
+    DROP  ADV-CLEAR-OLD
+    adv-proj @ PROJ-DEACTIVATE EXIT
+  THEN
+  adv-proj @ PROJ-TTL!
+  \ Compute new position
+  adv-proj @ PROJ-HDG@
+  DUP DIR-DX + C@  adv-proj @ PROJ-X@ +  WRAP-X  ( hdg nx )
+  SWAP
+  DUP DIR-DY + C@  adv-proj @ PROJ-Y@ +  WRAP-Y  ( nx hdg ny )
+  NIP                                              ( nx ny )
+  \ Check target cell
+  2DUP GRID@
+  DUP CELL-WALL = IF
+    \ Hit wall — destroy projectile
+    DROP ADV-CLEAR-OLD
+    adv-proj @ PROJ-DEACTIVATE  2DROP EXIT
+  THEN
+  DUP 2 >= OVER 9 <= AND IF
+    \ Hit a bot
+    2 -  >R                     \ R: target-bot#
+    ADV-CLEAR-OLD
+    \ Apply damage = power × 10
+    adv-proj @ PROJ-POWER@ 10 *
+    DUP adv-proj @ PROJ-OWNER@  SCORE-DAMAGE
+    R@  adv-proj @ PROJ-OWNER@  adv-tick @  APPLY-DAMAGE DROP
+    R> DROP
+    adv-proj @ PROJ-DEACTIVATE  2DROP EXIT
+  THEN
+  \ Powerup or empty — check for pickup destruction
+  DUP CELL-HP = OVER CELL-EP = OR IF
+    DROP  \ destroy powerup, projectile continues
+  ELSE DROP THEN
+  \ Move projectile to new position
+  ADV-CLEAR-OLD
+  2DUP  adv-proj @ PROJ-Y!  adv-proj @ PROJ-X!
+  CELL-PROJ -ROT GRID! ;
+
+: ADVANCE-PROJECTILES  ( tick -- )
+  MAX-PROJS 0 DO
+    I OVER ADVANCE-ONE-PROJ
+  LOOP  DROP ;
+
+\ ------------------------------------------------------------
+\ §13  Action Resolution
+\ ------------------------------------------------------------
+\ Resolve in bot-index order: moves, turns, fires, shields, scans
+
+VARIABLE act-bot
+VARIABLE act-tick
 
 : RESOLVE-MOVE  ( bot# -- )
-  DUP ACTION@ DROP ACT-MOVE <> IF DROP EXIT THEN
-  DUP ACTION@ NIP              \ param = speed
-  OVER BOT-HEADING@
-  SWAP 0 DO                    \ move 'speed' cells
-    DUP DIR-DX + C@            \ dx
-    2 PICK BOT-X@ +  WRAP-X
-    OVER DIR-DY + C@           \ dy
-    3 PICK BOT-Y@ +  WRAP-Y
-    2DUP GRID@ CELL-EMPTY = IF
+  act-bot !
+  act-bot @ ACTION@ DROP ACT-MOVE <> IF EXIT THEN
+  act-bot @ ACTION@ NIP            \ param = speed
+  act-bot @ BOT-HEADING@
+  SWAP 0 DO                       \ move 'speed' cells
+    DUP DIR-DX + C@
+    act-bot @ BOT-X@ +  WRAP-X
+    OVER DIR-DY + C@
+    act-bot @ BOT-Y@ +  WRAP-Y    ( hdg nx ny )
+    2DUP GRID@
+    DUP CELL-EMPTY = OVER CELL-HP = OR OVER CELL-EP = OR IF
+      \ Check for powerup pickup
+      DUP CELL-HP = IF
+        act-bot @ BOT-HEALTH@ 25 + 100 MIN  act-bot @ BOT-HEALTH!
+        act-tick @ act-bot @  EVT-PICKUP  CELL-HP  LOG-EVENT
+      THEN
+      DUP CELL-EP = IF
+        act-bot @ BOT-ENERGY@ 20 + 100 MIN  act-bot @ BOT-ENERGY!
+        act-tick @ act-bot @  EVT-PICKUP  CELL-EP  LOG-EVENT
+      THEN
+      DROP
       \ Clear old cell
-      3 PICK DUP BOT-X@  SWAP BOT-Y@  CELL-EMPTY -ROT GRID!
-      \ Move bot
-      OVER  3 PICK BOT-X!
-      DUP   3 PICK BOT-Y!
-      \ Set new cell
-      3 PICK 2 +  -ROT GRID!
+      CELL-EMPTY  act-bot @ BOT-X@  act-bot @ BOT-Y@  GRID!
+      \ Update bot position
+      OVER act-bot @ BOT-X!
+      DUP  act-bot @ BOT-Y!
+      \ Mark new cell with bot
+      act-bot @ 2 +  -ROT GRID!
       \ Deduct energy
-      3 PICK DUP BOT-ENERGY@ 1- 0 MAX SWAP BOT-ENERGY!
+      act-bot @ DUP BOT-ENERGY@ 1- 0 MAX SWAP BOT-ENERGY!
     ELSE
-      2DROP  LEAVE
+      DROP 2DROP  LEAVE          \ blocked — stop moving
     THEN
   LOOP
-  DROP DROP ;
+  DROP ;  \ drop heading
 
 : RESOLVE-TURN  ( bot# -- )
-  DUP ACTION@ DROP
+  act-bot !
+  act-bot @ ACTION@ DROP
   DUP ACT-TURNL = IF
-    DROP  DUP ACTION@ NIP     \ steps
-    OVER BOT-HEADING@  SWAP -  8 MOD
+    DROP  act-bot @ ACTION@ NIP
+    act-bot @ BOT-HEADING@  SWAP -  8 MOD
     DUP 0< IF 8 + THEN
-    SWAP BOT-HEADING!
+    act-bot @ BOT-HEADING!
   ELSE ACT-TURNR = IF
-    DUP ACTION@ NIP
-    OVER BOT-HEADING@  +  8 MOD
-    SWAP BOT-HEADING!
+    act-bot @ ACTION@ NIP
+    act-bot @ BOT-HEADING@  +  8 MOD
+    act-bot @ BOT-HEADING!
   ELSE
-    DROP DROP
+    DROP
   THEN THEN ;
 
-: RESOLVE-FIRE  ( bot# tick -- )
-  SWAP DUP ACTION@ DROP ACT-FIRE <> IF DROP DROP EXIT THEN
-  DUP ACTION@ NIP              \ power
-  DUP 10 * >R                  \ energy cost → R
-  OVER BOT-ENERGY@  R@ >= IF
-    OVER DUP BOT-ENERGY@  R@ -  SWAP BOT-ENERGY!
-    \ Place projectile in front of bot
-    OVER BOT-HEADING@
-    2 PICK BOT-X@  OVER DIR-DX + C@ +  WRAP-X
-    3 PICK BOT-Y@  OVER DIR-DY + C@ +  WRAP-Y   ( bot# power hdg nx ny )
-    2DUP GRID@ CELL-EMPTY = IF
-      CELL-PROJ -ROT GRID!
-      \ Log fire event
-      ROT SWAP  EVT-ACTION  0  LOG-EVENT  ( simplified )
-    ELSE
-      2DROP
-    THEN
-    DROP
-  ELSE DROP
-  THEN
-  R> DROP  DROP ;
+VARIABLE fire-px   \ projectile spawn x
+VARIABLE fire-py   \ projectile spawn y
 
-\ Simplified resolution — real version handles all action types
+: RESOLVE-FIRE  ( bot# tick -- )
+  act-tick !  act-bot !
+  act-bot @ ACTION@ DROP ACT-FIRE <> IF EXIT THEN
+  act-bot @ ACTION@ NIP            \ ( power )
+  1 MAX 3 MIN                      \ clamp power 1–3
+  DUP 10 *                         \ ( power cost )
+  act-bot @ BOT-ENERGY@ OVER >= IF
+    \ Deduct energy
+    act-bot @ BOT-ENERGY@ SWAP -  act-bot @ BOT-ENERGY!
+    \ Compute spawn position (one cell ahead of bot)
+    act-bot @ BOT-HEADING@
+    DUP DIR-DX + C@  act-bot @ BOT-X@ +  WRAP-X  fire-px !
+    DUP DIR-DY + C@  act-bot @ BOT-Y@ +  WRAP-Y  fire-py !
+    DROP                           \ drop heading  ( power )
+    \ PROJ-SPAWN ( x y heading power owner -- flag )
+    fire-px @  fire-py @  act-bot @ BOT-HEADING@
+    3 PICK  act-bot @
+    PROJ-SPAWN IF
+      act-tick @  act-bot @  EVT-ACTION  ACT-FIRE  LOG-EVENT
+    THEN
+    DROP                           \ drop original power
+  ELSE
+    2DROP                          \ drop power + cost
+  THEN ;
+
+: RESOLVE-SHIELD  ( bot# -- )
+  act-bot !
+  act-bot @ ACTION@ DROP ACT-SHIELD <> IF EXIT THEN
+  act-bot @ ACTION@ NIP            \ ( strength )
+  DUP 1 MAX 3 MIN                  \ clamp 1–3
+  DUP 5 *                          \ ( str cost )
+  act-bot @ BOT-ENERGY@ OVER >= IF
+    act-bot @ BOT-ENERGY@ SWAP -  act-bot @ BOT-ENERGY!
+    act-bot @ BOT-SHIELD@ +  255 MIN  act-bot @ BOT-SHIELD!
+  ELSE
+    2DROP
+  THEN ;
+
+: RESOLVE-SCAN  ( bot# -- )
+  act-bot !
+  act-bot @ ACTION@ DROP ACT-SCAN <> IF EXIT THEN
+  act-bot @ BOT-ENERGY@ 2 >= IF
+    act-bot @ BOT-ENERGY@ 2 -  act-bot @ BOT-ENERGY!
+    1  scan-flags act-bot @ + C!   \ flag for next obs gen
+  THEN ;
+
 : RESOLVE-ACTIONS  ( tick -- )
+  act-tick !
   MAX-BOTS 0 DO
     I BOT-ALIVE? IF
       I RESOLVE-MOVE
       I RESOLVE-TURN
-      I OVER RESOLVE-FIRE
+      I act-tick @ RESOLVE-FIRE
+      I RESOLVE-SHIELD
+      I RESOLVE-SCAN
+      \ Log action
+      act-tick @ I  EVT-ACTION
+      I ACTION@ DROP              \ action code as data
+      LOG-EVENT
     THEN
-  LOOP  DROP ;
+  LOOP ;
 
-\ Energy regen: +1 per tick, capped at 100
+\ ------------------------------------------------------------
+\ §14  Shield Decay & Energy Regen
+\ ------------------------------------------------------------
+
+: DECAY-SHIELDS  ( -- )
+  MAX-BOTS 0 DO
+    I BOT-ALIVE? IF
+      I BOT-SHIELD@ DUP 0> IF
+        1- I BOT-SHIELD!
+      ELSE DROP THEN
+    THEN
+  LOOP ;
+
 : REGEN-ENERGY  ( -- )
   MAX-BOTS 0 DO
     I BOT-ALIVE? IF
@@ -490,24 +965,21 @@ CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-RANDOM ,
   THEN ;
 
 \ ------------------------------------------------------------
-\ §11  Checkpoint
+\ §15  Checkpoint
 \ ------------------------------------------------------------
 
 : CHECKPOINT  ( tick -- )
-  \ CRC32 of grid + bot-state for quick integrity check
   ckpt-buf B.ZERO
-  arena-grid B.DATA GRID-CELLS CRC32  ckpt-buf B.DATA !
-  bot-state  B.DATA 64 CRC32         ckpt-buf B.DATA 8 + !
+  GRID-DATA GRID-CELLS CRC32       ckpt-buf B.DATA !
+  BOTS-DATA MAX-BOTS BOT-REC * CRC32  ckpt-buf B.DATA 8 + !
   ( tick )  ckpt-buf B.DATA 16 + W!
-  \ Log checkpoint event
   0 EVT-CHECKPOINT 0 LOG-EVENT ;
 
 \ ------------------------------------------------------------
-\ §12  Seed Commit / Reveal (KDOS Crypto)
+\ §16  Seed Commit / Reveal (KDOS Crypto)
 \ ------------------------------------------------------------
 
 : SEED-GENERATE  ( -- )
-  \ Fill match-seed from TRNG
   4 0 DO
     RANDOM  match-seed B.DATA  I 3 LSHIFT +  !
   LOOP ;
@@ -515,15 +987,13 @@ CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-RANDOM ,
 : SEED-COMMIT  ( -- )
   match-seed B.DATA 32  seed-commit B.DATA  SHA3 ;
 
+CREATE seed-verify-tmp 32 ALLOT
 : SEED-VERIFY  ( -- flag )
-  \ Recompute commitment and compare
-  CREATE seed-tmp 32 ALLOT
-  match-seed B.DATA 32  seed-tmp  SHA3
-  seed-commit B.DATA  seed-tmp  32  VERIFY
-;
+  match-seed B.DATA 32  seed-verify-tmp  SHA3
+  seed-commit B.DATA  seed-verify-tmp  32  VERIFY ;
 
 \ ------------------------------------------------------------
-\ §13  Match Receipt
+\ §17  Match Receipt
 \ ------------------------------------------------------------
 
 : GEN-RECEIPT  ( tick winner -- )
@@ -545,22 +1015,20 @@ CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-RANDOM ,
   LOOP
   \ +76: event hash chain (32 bytes)
   log-hash  R@ 76 +  32 CMOVE
-  \ +108: state root = SHA-3(grid || bot-state)
+  \ +108: state root = SHA-3( grid || bot-state )
   SHA3-INIT
-  arena-grid B.DATA GRID-CELLS SHA3-UPDATE
-  bot-state  B.DATA 64 SHA3-UPDATE
+  GRID-DATA GRID-CELLS SHA3-UPDATE
+  BOTS-DATA MAX-BOTS BOT-REC * SHA3-UPDATE
   R@ 108 + SHA3-FINAL
   R> DROP ;
 
-\ Save receipt to filesystem
 : SAVE-RECEIPT  ( -- )
   match-receipt S" receipt" SAVE-BUFFER ;
 
 \ ------------------------------------------------------------
-\ §14  TUI — Arena Viewer
+\ §18  TUI — Arena Viewer
 \ ------------------------------------------------------------
 
-\ Cell character map
 : CELL-CHAR  ( cell -- char )
   DUP CELL-EMPTY = IF DROP  [CHAR] .  EXIT THEN
   DUP CELL-WALL  = IF DROP  [CHAR] #  EXIT THEN
@@ -568,19 +1036,18 @@ CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-RANDOM ,
   DUP CELL-HP    = IF DROP  [CHAR] +  EXIT THEN
   DUP CELL-EP    = IF DROP  [CHAR] $  EXIT THEN
   DUP 2 >= OVER 9 <= AND IF
-    2 -  [CHAR] A +  EXIT      \ bots → A B C D
+    2 -  [CHAR] A +  EXIT
   THEN
   DROP [CHAR] ? ;
 
-\ Cell color
 : CELL-COLOR  ( cell -- )
-  DUP 2 >= OVER 9 <= AND IF    \ bot colors
+  DUP 2 >= OVER 9 <= AND IF
     2 -
     CASE
-      0 OF 2 FG ENDOF          \ A = green
-      1 OF 4 FG ENDOF          \ B = blue
-      2 OF 5 FG ENDOF          \ C = magenta
-      3 OF 3 FG ENDOF          \ D = yellow
+      0 OF 2 FG ENDOF
+      1 OF 4 FG ENDOF
+      2 OF 5 FG ENDOF
+      3 OF 3 FG ENDOF
     ENDCASE
     BOLD EXIT
   THEN
@@ -603,26 +1070,33 @@ CREATE BOT-XTS  ' BOT-RANDOM ,  ' BOT-AGGRO ,  ' BOT-CAUTIOUS ,  ' BOT-RANDOM ,
 
 : DRAW-SIDEBAR  ( tick -- )
   35 1 AT-XY  ." Tick: " .
+  35 2 AT-XY  ." Projs: " PROJ-COUNT .
   MAX-BOTS 0 DO
-    35 I 3 + AT-XY
+    35 I 4 + AT-XY
     I [CHAR] A + EMIT  ." : "
     I BOT-ALIVE? IF
-      ."  HP=" I BOT-HEALTH@ .
-      ."  E="  I BOT-ENERGY@ .
-      ."  S="  I BOT-SHIELD@ .
+      ."  HP=" I BOT-HEALTH@ 3 .R
+      ."  E="  I BOT-ENERGY@ 3 .R
+      ."  S="  I BOT-SHIELD@ 2 .R
+      ."  K="  I BOT-KILLS@  .
       ."  Sc=" I BOT-SCORE@  .
     ELSE
-      ." [DEAD]"
+      I BOT-STATUS@ 2 = IF
+        ." [TIMEOUT]"
+      ELSE
+        ." [DEAD]"
+      THEN
     THEN
   LOOP
-  35 8 AT-XY  ." Alive: " ALIVE-COUNT .
-  35 9 AT-XY  ." Events: " log-count @ . ;
+  35 9 AT-XY  ." Alive: " ALIVE-COUNT .
+  35 10 AT-XY ." Events: " log-count @ .
+  35 11 AT-XY ." HBW: " hbw-ok @ IF ." Yes" ELSE ." No" THEN ;
 
 : DRAW-ARENA  ( tick -- )
   DRAW-GRID  DRAW-SIDEBAR ;
 
 \ ------------------------------------------------------------
-\ §15  Match Loop
+\ §19  Match Loop (pipeline-based tick)
 \ ------------------------------------------------------------
 
 VARIABLE match-running
@@ -638,8 +1112,10 @@ VARIABLE match-end-hook  ' NOOP match-end-hook !
   match-max-ticks !
   DUP num-bots !
   GRID-CLEAR
-  bot-state B.ZERO
+  BOTS-DATA MAX-BOTS BOT-REC * ERASE
   action-buf B.ZERO
+  PROJS-CLEAR
+  scan-flags MAX-BOTS ERASE
   LOG-RESET
   SEED-GENERATE
   SEED-COMMIT
@@ -649,23 +1125,35 @@ VARIABLE match-end-hook  ' NOOP match-end-hook !
   0 match-tick !
   1 match-running ! ;
 
+\ Pipeline tick: 11-step deterministic simulation
 : TICK  ( -- )
+  \ 1. Generate observations (including radar + proj-radar)
   GEN-ALL-OBS
+  \ 2. Clear action buffer
   ACTIONS-CLEAR
-  num-bots @ 0 DO
-    I BOT-ALIVE? IF  I DISPATCH-BOT  THEN
-  LOOP
+  \ 3. Dispatch bots, collect actions
+  DISPATCH-ALL-BOTS
+  \ 4. Resolve all actions in bot-index order
   match-tick @ RESOLVE-ACTIONS
+  \ 5. Advance projectiles (move, hit detection, damage)
+  match-tick @ ADVANCE-PROJECTILES
+  \ 6. Decay shields (−1 per tick)
+  DECAY-SHIELDS
+  \ 7. Regenerate energy (+1 per tick, cap 100)
   REGEN-ENERGY
-  \ Periodic powerups
+  \ 8. Periodic powerup spawns
   20 PRNG-RANGE 0= IF CELL-HP PLACE-POWERUP THEN
   30 PRNG-RANGE 0= IF CELL-EP PLACE-POWERUP THEN
-  \ Checkpoint
+  \ 9. Checkpoint if interval reached
   match-tick @ CKPT-INTERVAL MOD 0= IF
     match-tick @ CHECKPOINT
   THEN
+  \ 10. Clear scan flags (consumed during obs gen)
+  scan-flags MAX-BOTS ERASE
+  \ 11. Advance tick counter
   1 match-tick +!
-  tick-hook @ EXECUTE ;          \ net.f hooks spectator broadcast here
+  \ Extension hook (net.f hooks spectator broadcast here)
+  tick-hook @ EXECUTE ;
 
 : RUN-MATCH  ( n-bots max-ticks -- winner )
   INIT-MATCH
@@ -675,7 +1163,7 @@ VARIABLE match-end-hook  ' NOOP match-end-hook !
     match-tick @ DRAW-ARENA
     CHECK-WIN DUP 0>= IF
       \ Winner found
-      DUP match-end-hook @ EXECUTE   \ broadcast end
+      DUP match-end-hook @ EXECUTE
       match-tick @ SWAP GEN-RECEIPT
       0 match-running !
       EXIT
@@ -689,7 +1177,7 @@ VARIABLE match-end-hook  ' NOOP match-end-hook !
           2DROP  I  I BOT-SCORE@
         THEN
       LOOP  DROP
-      DUP match-end-hook @ EXECUTE   \ broadcast end
+      DUP match-end-hook @ EXECUTE
       match-tick @ SWAP GEN-RECEIPT
       0 match-running !
       EXIT
@@ -698,12 +1186,8 @@ VARIABLE match-end-hook  ' NOOP match-end-hook !
   AGAIN ;
 
 \ ------------------------------------------------------------
-\ §16  Tournament Framework
+\ §20  Tournament Framework
 \ ------------------------------------------------------------
-
-\ Tournament config structure (8 bytes)
-\ +0 style(u8) +1 entrants(u8) +2 bots/match(u8) +3 match-len(u16)
-\ +5 rounds(u8) +6 bo-count(u8) +7 flags(u8)
 
 CREATE tourney-cfg  8 ALLOT
 
@@ -724,7 +1208,6 @@ CREATE tourney-cfg  8 ALLOT
 : T-FLAGS!      tourney-cfg 7 + C! ;
 
 \ Leaderboard: 8 bytes per entrant (wins:2 losses:2 draws:2 score:2)
-\ Max 32 entrants = 256 bytes
 CREATE leaderboard  256 ALLOT
 
 : LB-ADDR  ( idx -- addr )  3 LSHIFT leaderboard + ;
@@ -751,7 +1234,6 @@ CREATE leaderboard  256 ALLOT
     I LB-SCORE@  6 .R  CR
   LOOP ;
 
-\ Round-Robin: generate all pairs
 : RR-MATCHES  ( -- total )
   T-ENTRANTS@ DUP 1-  * 2 / ;
 
@@ -761,8 +1243,7 @@ CREATE leaderboard  256 ALLOT
   T-ENTRANTS@ 1- 0 DO
     T-ENTRANTS@ I 1+ DO
       CR ." Match: Bot " J . ." vs Bot " I . CR
-      \ For simplicity, always 2-bot matches with default bot XTs
-      2 T-MATCHLEN@ RUN-MATCH     ( -- winner )
+      2 T-MATCHLEN@ RUN-MATCH
       DUP 0>= IF
         DUP J = IF  J LB-WIN!  I LB-LOSS!
         ELSE        I LB-WIN!  J LB-LOSS!
@@ -774,7 +1255,6 @@ CREATE leaderboard  256 ALLOT
   LOOP
   .LEADERBOARD ;
 
-\ FFA: single match with all entrants (up to 4)
 : RUN-FFA  ( -- )
   LB-RESET
   T-ENTRANTS@ MAX-BOTS MIN  T-MATCHLEN@  RUN-MATCH
@@ -782,11 +1262,11 @@ CREATE leaderboard  256 ALLOT
   .LEADERBOARD ;
 
 \ ------------------------------------------------------------
-\ §17  Top-Level Commands
+\ §21  Top-Level Commands
 \ ------------------------------------------------------------
 
-\ Quick 2-bot demo match
 : ARENA-DEMO  ( -- )
+  HBW-INIT
   2 DEFAULT-TICKS RUN-MATCH
   CR ." Match complete.  Winner: "
   DUP 0>= IF  [CHAR] A + EMIT  ELSE DROP ." Draw"  THEN
@@ -794,16 +1274,16 @@ CREATE leaderboard  256 ALLOT
   SAVE-RECEIPT
   ." Receipt saved." CR ;
 
-\ Quick 4-bot demo
 : ARENA-DEMO4  ( -- )
+  HBW-INIT
   4 DEFAULT-TICKS RUN-MATCH
   CR ." Match complete.  Winner: "
   DUP 0>= IF  [CHAR] A + EMIT  ELSE DROP ." Draw"  THEN
   CR ;
 
-\ Configure and run round-robin
 : ARENA-RR  ( -- )
-  0 T-STYLE!        \ round-robin
+  HBW-INIT
+  0 T-STYLE!
   4 T-ENTRANTS!
   2 T-BPM!
   DEFAULT-TICKS T-MATCHLEN!
@@ -811,18 +1291,24 @@ CREATE leaderboard  256 ALLOT
   0 T-FLAGS!
   RUN-RR-TOURNAMENT ;
 
-\ Status
 : ARENA-STATUS  ( -- )
   CR ." === World-Secure Arena ===" CR
   ." Grid: " GRID-W . ." x" GRID-H . CR
   ." Max bots: " MAX-BOTS . CR
   ." PRNG: xoshiro256**" CR
   ." Crypto: SHA-3 + CRC32" CR
-  ." Cores: " NCORES . CR
-  ." Heap free: " HEAP-FREE-BYTES . ." bytes" CR
-  ." Buffers:" CR  BUFFERS ;
+  ." Cores: " NCORES .
+  ." (Full: " N-FULL . ." )" CR
+  ." HBW: "
+  hbw-ok @ IF
+    ." allocated (" HBW-FREE-BYTES . ." free)"
+  ELSE
+    ." fallback (regular RAM)"
+  THEN CR
+  ." Micro-cores: "
+  use-ucores @ IF ." enabled" ELSE ." disabled (direct exec)" THEN CR
+  ." Heap free: " HEAP-FREE-BYTES . ." bytes" CR ;
 
-\ Help
 : ARENA-HELP  ( -- )
   CR ." World-Secure Bot Arena Commands:" CR
   ."   ARENA-DEMO    — Run 2-bot demo match" CR
@@ -834,9 +1320,14 @@ CREATE leaderboard  256 ALLOT
   ."   NET-START     — Start TCP+UDP server" CR
   ."   NET-STOP      — Stop server" CR
   ."   NET-STATUS    — Show connections + stats" CR
-  ."   ARENA-HELP    — This message" CR ;
+  CR ." Replay Commands (via replay.f):" CR
+  ."   REPLAY-LAST   — Replay last match" CR
+  ."   REPLAY-VERIFY — Verify replay integrity" CR
+  CR ."   ARENA-HELP    — This message" CR ;
 
 CR ." World-Secure arena loaded.  Type ARENA-HELP for commands." CR
 
-\ Load networking module
+\ Load additional modules
+S" tui.f" FSLOAD
 S" net.f" FSLOAD
+S" replay.f" FSLOAD

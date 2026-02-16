@@ -167,12 +167,15 @@ structures (grid, bot state, observations, logs) will be buffers.
 
 **Arena buffer plan:**
 ```
-0 1 1024 BUFFER arena-grid     \ 32×32 cells (16 tiles)
-0 1   64 BUFFER bot-state      \ 4×16 B = 1 tile
-0 1   64 BUFFER obs-buf-0      \ observation bot 0 (1 tile)
-0 1   64 BUFFER obs-buf-1
-0 1   64 BUFFER obs-buf-2
-0 1   64 BUFFER obs-buf-3
+\ === High-BW bank (tile-accelerated, dual-port) ===
+0 1 1024 HBW-BUFFER arena-grid     \ 32×32 cells (16 tiles) — tile-accel obs gen
+0 1   64 HBW-BUFFER bot-state      \ 4×16 B = 1 tile — tile-accel stats
+0 1   64 HBW-BUFFER obs-buf-0      \ observation bot 0 (1 tile)
+0 1   64 HBW-BUFFER obs-buf-1
+0 1   64 HBW-BUFFER obs-buf-2
+0 1   64 HBW-BUFFER obs-buf-3
+
+\ === Regular-BW bank 0 (CPU-only) ===
 0 1 4096 BUFFER event-log      \ ring of 8-byte entries (64 tiles)
 0 1  256 BUFFER match-receipt   \ 256 bytes (4 tiles)
 0 1  128 BUFFER checkpoint-buf  \ periodic snapshots (2 tiles)
@@ -180,6 +183,11 @@ structures (grid, bot state, observations, logs) will be buffers.
 0 1   32 BUFFER seed-buf        \ TRNG match seed
 0 1   32 BUFFER commit-buf      \ SHA-3 commitment hash
 ```
+
+HBW-BUFFER is a wrapper that allocates from HBW-BASE region.  Tile
+engine directly accesses these through the dual-port path — no bus
+contention with CPU.  CPU-only data (event log, receipts, PRNG) stays
+in bank 0.
 
 ---
 
@@ -199,6 +207,20 @@ simulation is a natural fit for a pipeline.
 | `BENCH` | `( xt -- cycles )` | Time word | ◆ compute budgets |
 | `.BENCH` | `( xt -- )` | Time + print | ◆ profiling |
 | `P.BENCH` | `( pipe -- )` | Time each step | ◆ profiling |
+
+### KDOS §1.1 — HBW Allocator
+
+| Word | Stack | Description | Arena Use |
+|------|-------|-------------|-----------|
+| `HBW-ALLOC` | `( u -- addr ior )` | Allocate from high-BW banks | ★ tile-accel arena data |
+| `HBW-FREE` | `( addr -- )` | Free HBW block | ◆ match cleanup |
+| `HBW-FREE-BYTES` | `( -- n )` | Free bytes in HBW region | ◆ capacity checks |
+| `.HBW` | `( -- )` | Print HBW allocator stats | ◆ dashboard |
+
+**Arena HBW plan:** All tile-accelerated data (grid, observations,
+bot-state) lives in HBW banks for dual-port tile engine access.
+Regular-BW bank 0 keeps BIOS/OS/stacks/dictionary. Code, event log,
+and receipts can stay in bank 0 since they're CPU-only.
 
 **Arena pipeline:**
 ```forth
@@ -249,6 +271,20 @@ Cooperative round-robin scheduler with 8 task slots.
 | `SPIN!` | `( n -- )` | Release spinlock | ○ low-level |
 | `IPI-SEND` | `( xt core -- )` | Raw IPI | ○ low-level |
 | `MBOX!` `MBOX@` | mailbox r/w | Mailbox data | ○ low-level |
+
+### BIOS Micro-Core / HBW Primitives
+
+| Word | Stack | Description | Arena Use |
+|------|-------|-------------|-----------|
+| `CLUSTER-EN!` | `( mask -- )` | Enable/disable micro-core clusters (bitmask) | ★ activate bot clusters |
+| `CLUSTER-EN@` | `( -- mask )` | Read enabled cluster mask | ◆ status |
+| `BARRIER-ARRIVE` | `( -- )` | Arrive at micro-cluster barrier | ★ bot sync |
+| `BARRIER-STATUS` | `( -- n )` | Check barrier status | ★ polling |
+| `SPAD` | `( -- addr )` | Scratchpad base for this micro-core | ★ bot local storage |
+| `HBW-BASE` | `( -- addr )` | Base address of high-bandwidth memory | ★ tile data placement |
+| `HBW-SIZE` | `( -- n )` | Total HBW region size in bytes | ◆ capacity check |
+| `N-FULL` | `( -- n )` | Number of full (major) cores | ★ dispatch decisions |
+| `MICRO?` | `( -- flag )` | Am I running on a micro-core? | ★ bot runtime check |
 
 ### KDOS §8.1 — Dispatch
 
@@ -313,6 +349,38 @@ Cooperative round-robin scheduler with 8 task slots.
 | `FS-ACQUIRE/RELEASE` | lock 2 | Filesystem lock | ◆ receipt file writes |
 | `HEAP-ACQUIRE/RELEASE` | lock 3 | Heap lock | ◆ concurrent alloc |
 | `WITH-LOCK` | `( xt lock# -- )` | Execute under lock | ★ clean locking |
+
+### KDOS §8.8 — Micro-Cluster Dispatch
+
+| Word | Stack | Description | Arena Use |
+|------|-------|-------------|-----------|
+| `UCORE-RUN` | `( xt core -- )` | Dispatch XT to micro-core | ★ bot dispatch to micro-cores |
+| `UCORE-WAIT` | `( core -- )` | Wait for micro-core completion | ★ collect bot results |
+| `UCORE-STATUS` | `( core -- flag )` | Check micro-core busy state | ◆ polling |
+| `CLUSTER-RUN` | `( xt cluster -- )` | Dispatch to all cores in a cluster | ◆ batch dispatch |
+| `CLUSTER-WAIT` | `( cluster -- )` | Wait for entire cluster | ◆ batch sync |
+| `UCORE-BUDGET!` | `( cycles core -- )` | Set compute budget for micro-core | ★ cycle-limit bots |
+| `UCORE-BUDGET@` | `( core -- cycles )` | Read remaining budget | ◆ monitoring |
+| `UCORE-SANDBOX!` | `( lo hi core -- )` | Set memory sandbox range | ★ bot isolation |
+| `CORE-TYPE@` | `( core -- type )` | Query core type (0=full, 1=micro) | ★ dispatch decisions |
+
+**Arena micro-core plan:**
+- Bots run on micro-cores (scalar-only — can't use tile ops)
+- Each bot gets a sandbox range (obs buffer read, action buffer write)
+- Compute budget prevents infinite loops
+- Full cores run tile-accelerated simulation (obs gen, damage calc)
+
+```
+Full cores (0–3):
+  Core 0: main loop, observation gen, action resolution, TUI
+  Core 1: tile-accelerated ops (B.SUM, B.ADD, etc.)
+  Cores 2–3: available for concurrent work
+
+Micro-clusters (3 clusters × 4 cores = 12):
+  Cluster 0 (cores 4–7):   bot dispatch for match 1
+  Cluster 1 (cores 8–11):  bot dispatch for match 2 (future)
+  Cluster 2 (cores 12–15): spare / tournament runner
+```
 
 ### ⚠ Memory Isolation Note
 

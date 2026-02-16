@@ -375,7 +375,8 @@ VARIABLE spec-count
   MSG-SPEC-ACK  net-txbuf B.DATA WS-PAYLOAD  13  NET-SEND
 ;
 
-\ --- MATCH-REQUEST → start match ---
+\ --- MATCH-REQUEST → MATCH-STARTED + run match + MATCH-RESULT ---
+VARIABLE match-req-sd
 : HANDLE-MATCH-REQ  ( sd payload len -- )
   DROP                           \ ignore len
   \ Payload: bot_ids[4] num_bots[1] max_ticks[2] flags[1]
@@ -383,36 +384,40 @@ VARIABLE spec-count
     DROP ERR-MATCH-ACTIVE S" Match already running" NET-SEND-ERROR
     EXIT
   THEN
-  \ Parse request
-  DUP 4 + C@ >R                 \ R: num_bots
-  DUP 5 + W@ >R                 \ R: num_bots max_ticks
+  \ Save sd and parse request
+  SWAP match-req-sd !            \ ( payload )
+  DUP 4 + C@                    \ num_bots
+  OVER 5 + W@                   \ max_ticks
+  ROT DROP                       \ drop payload  ( num_bots max_ticks )
   \ Generate match ID
   RANDOM match-id !
   RANDOM match-id 4 + !
-  \ Build MATCH-STARTED: match_id[8] seed_commit[32] num_bots[1] bot_ids[4] max_ticks[2]
+  \ Send MATCH-STARTED with seed commitment (before match runs)
   net-txbuf B.DATA WS-PAYLOAD >R
-  match-id   R@ 8 CMOVE         \ match_id
-  \ We'll commit seed after match init
-  R@ 8 + 32 ERASE               \ placeholder for seed_commit
+  match-id   R@ 8 CMOVE         \ +0: match_id
+  seed-commit B.DATA  R@ 8 +  32 CMOVE   \ +8: seed commitment
+  OVER R@ 40 + C!               \ +40: num_bots
+  DUP  R@ 41 + W!               \ +41: max_ticks
   R> DROP
-  \ Start the match
-  R> R>                          \ ( sd payload max_ticks num_bots )
-  SWAP                           \ ( sd payload num_bots max_ticks )
-  RUN-MATCH                      \ ( sd payload winner )
+  match-req-sd @
+  MSG-MATCH-START  net-txbuf B.DATA WS-PAYLOAD  43  NET-SEND
+  \ Run the match  ( num_bots max_ticks )
+  SWAP RUN-MATCH                 \ ( winner )
   1 matches-run +!
-  \ Build MATCH-RESULT: match_id[8] winner[1] ticks[2] scores[4×2] receipt_len[2] receipt[256]
+  \ Build MATCH-RESULT with seed reveal
   net-txbuf B.DATA WS-PAYLOAD >R
   match-id R@ 8 CMOVE           \ +0: match_id
   R@ 8 + C!                     \ +8: winner
   match-tick @ R@ 9 + W!        \ +9: ticks
   MAX-BOTS 0 DO
-    I BOT-SCORE@  R@ 11 +  I 2* +  W!  \ +11: scores
+    I BOT-SCORE@  R@ 11 +  I 2* +  W!
   LOOP
-  256 R@ 19 + W!                \ +19: receipt_len
-  match-receipt B.DATA  R@ 21 +  256 CMOVE  \ +21: receipt
+  match-seed B.DATA  R@ 19 +  32 CMOVE   \ +19: seed reveal
+  256 R@ 51 + W!                \ +51: receipt_len
+  match-receipt B.DATA  R@ 53 +  256 CMOVE  \ +53: receipt
   R> DROP
-  NIP                            \ drop payload
-  MSG-MATCH-RESULT  net-txbuf B.DATA WS-PAYLOAD  277  NET-SEND
+  match-req-sd @
+  MSG-MATCH-RESULT  net-txbuf B.DATA WS-PAYLOAD  309  NET-SEND
 ;
 
 \ --- BYE → disconnect ---
@@ -421,6 +426,55 @@ VARIABLE spec-count
   CL-FIND-SD DUP -1 <> IF
     CL-DISCONNECT
   ELSE DROP THEN ;
+
+\ --- BOT-LIST → BOT-LIST-RESP ---
+: HANDLE-BOT-LIST  ( sd payload len -- )
+  2DROP                          \ ignore payload
+  net-txbuf B.DATA WS-PAYLOAD >R
+  bot-count @ R@ C!              \ +0: count
+  0  >R                          \ R: entry-offset (after count byte)
+  MAX-NET-BOTS 0 DO
+    I BOT-REG-ADDR C@ 0<> IF
+      I 1+  net-txbuf B.DATA WS-PAYLOAD 1+ R@ +  C!     \ bot_id
+      I BOT-REG-NAME  net-txbuf B.DATA WS-PAYLOAD 2 + R@ + NAME-LEN CMOVE
+      I BOT-REG-STAT@  net-txbuf B.DATA WS-PAYLOAD 18 + R@ +  C!
+      I BOT-REG-HASH  net-txbuf B.DATA WS-PAYLOAD 19 + R@ + 8 CMOVE
+      R> 27 + >R                 \ advance offset
+    THEN
+  LOOP
+  R> 1+                          \ total payload = offset + 1 (count byte)
+  R> DROP                        \ drop initial R (old WS-PAYLOAD ptr)
+  MSG-BOT-LIST-R  net-txbuf B.DATA WS-PAYLOAD  ROT  NET-SEND
+;
+
+\ --- RECEIPT → RECEIPT-RESP ---
+: HANDLE-RECEIPT  ( sd payload len -- )
+  2DROP
+  net-txbuf B.DATA WS-PAYLOAD >R
+  match-id R@ 8 CMOVE           \ +0: match_id
+  256 R@ 8 + W!                 \ +8: receipt_len
+  match-receipt B.DATA  R@ 10 +  256 CMOVE  \ +10: receipt data
+  R> DROP
+  MSG-RECEIPT-R  net-txbuf B.DATA WS-PAYLOAD  266  NET-SEND
+;
+
+\ --- CHALLENGE → CHALLENGE-RESP ---
+: HANDLE-CHALLENGE  ( sd payload len -- )
+  DROP                           \ ignore len
+  \ Payload: challenger_name[16] bot_id[1] opponent_bot_id[1]
+  match-running @ IF
+    DROP ERR-MATCH-ACTIVE S" Match already running" NET-SEND-ERROR
+    EXIT
+  THEN
+  \ Accept challenge — build response
+  RANDOM match-id !  RANDOM match-id 4 + !
+  DROP                           \ drop payload
+  net-txbuf B.DATA WS-PAYLOAD >R
+  0 R@ C!                       \ +0: status=0 (accepted)
+  match-id R@ 1+ 8 CMOVE        \ +1: match_id
+  R> DROP
+  MSG-CHALLENGE-R  net-txbuf B.DATA WS-PAYLOAD  9  NET-SEND
+;
 
 \ ------------------------------------------------------------
 \ §8  Message Dispatcher
@@ -442,11 +496,13 @@ VARIABLE spec-count
   R> CASE                        \ dispatch on type
     MSG-HELLO      OF  2 PICK HANDLE-HELLO       ENDOF
     MSG-BOT-SUBMIT OF  2 PICK HANDLE-BOT-SUBMIT  ENDOF
-    MSG-BOT-LIST   OF  2 PICK HANDLE-STATUS       ENDOF  \ TODO: proper bot list
+    MSG-BOT-LIST   OF  2 PICK HANDLE-BOT-LIST     ENDOF
     MSG-MATCH-REQ  OF  2 PICK HANDLE-MATCH-REQ   ENDOF
     MSG-SPECTATE   OF  2 PICK HANDLE-SPECTATE    ENDOF
     MSG-STATUS     OF  2 PICK HANDLE-STATUS      ENDOF
     MSG-LEADERBOARD OF 2 PICK HANDLE-LEADERBOARD ENDOF
+    MSG-RECEIPT    OF  2 PICK HANDLE-RECEIPT      ENDOF
+    MSG-CHALLENGE  OF  2 PICK HANDLE-CHALLENGE    ENDOF
     MSG-BYE        OF  2 PICK HANDLE-BYE         ENDOF
     \ Unknown message
     2DROP R@  ERR-UNKNOWN-MSG S" Unknown message type"  NET-SEND-ERROR

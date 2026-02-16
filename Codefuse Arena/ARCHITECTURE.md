@@ -4,11 +4,8 @@
 
 This document describes a bot-arena application that runs **on top of
 KDOS** as a Forth application.  It uses existing KDOS words (buffers,
-kernels, pipelines, scheduler, crypto) and future KDOS words for
-micro-core dispatch (TBD — not yet in emulator or KDOS).
-
-This is an ideas document, not a final spec.  The emulator and KDOS
-need to catch up with micro-core support before full implementation.
+kernels, pipelines, scheduler, crypto) and the now-available micro-core
+dispatch (KDOS §8.8) and HBW memory allocator (KDOS §1.1).
 
 ---
 
@@ -17,64 +14,126 @@ need to catch up with micro-core support before full implementation.
 A real-time bot-arena where:
 
 - Each match is an isolated "world" with a fixed-timestep simulation
-- 2–4 bots compete on a grid, dispatched to available cores
-  (assignment depends on active worlds and core availability — not
-  necessarily 1 bot per micro-core)
+- 2–4 bots compete on a grid, dispatched to **micro-cores** (scalar-only,
+  sandboxed, cycle-budgeted)
+- Full cores run tile-accelerated simulation with HBW memory
 - Every tick: simulator generates observations → bots return actions →
   simulator advances state
 - A match seed (from TRNG) makes everything deterministic and replayable
 - The system maintains an event log, periodic checkpoints, and a
   signed match receipt for verification
 
-## 2. KDOS Integration
+## 2. Hardware Model (16-Core Heterogeneous SoC)
 
-The arena is a KDOS application — a set of Forth words loaded from a
-`.f` file via `FSLOAD`.  It builds on existing KDOS subsystems:
+The arena runs on the Megapad-64's heterogeneous compute fabric:
+
+### Core Types
+
+| Type | Count | Features | Arena Role |
+|------|-------|----------|------------|
+| **Full (MP64)** | 4 | Tile engine, I-cache, HW multiplier, FP16 | Simulation, obs gen, damage calc |
+| **Micro (MP64µ)** | 12 (3×4) | Scalar-only, no tile/cache, shift-add mul | Bot execution |
+
+### Memory Banks
+
+| Bank | Size | Bandwidth | Address Range | Arena Use |
+|------|------|-----------|---------------|-----------|
+| Bank 0 | 1 MiB | Regular (single CPU port) | `0x00_0000` | BIOS, KDOS, stacks, event log, receipts |
+| Bank 1 | 1 MiB | High (dual-port: CPU + Tile) | `HBW-BASE` | Arena grid, bot-state, observations |
+| Bank 2 | 1 MiB | High (dual-port) | `HBW-BASE + 1M` | Checkpoint data, replay buffers |
+| Bank 3 | 1 MiB | High (dual-port) | `HBW-BASE + 2M` | Future: concurrent matches, expanded grid |
+
+### Key BIOS Words
+
+| Word | Stack | Description |
+|------|-------|-------------|
+| `MICRO?` | `( -- flag )` | Am I on a micro-core? |
+| `N-FULL` | `( -- n )` | Number of full cores (4) |
+| `HBW-BASE` | `( -- addr )` | Start of HBW region |
+| `HBW-SIZE` | `( -- n )` | Total HBW bytes |
+| `CLUSTER-EN!` | `( mask -- )` | Enable micro-core clusters |
+| `SPAD` | `( -- addr )` | Per-core scratchpad address |
+| `CORE-TYPE@` | CSR read | 0=full, 1=micro |
+
+## 3. KDOS Integration
+
+The arena is a KDOS application — a set of Forth words loaded from
+`.f` files via `FSLOAD`.  It builds on existing KDOS subsystems:
 
 | KDOS Subsystem | Arena Usage |
 |----------------|-------------|
 | **Buffers** | World grid, bot states, observations, actions, event log, checkpoints |
+| **HBW Allocator (§1.1)** | Tile-accelerated buffers in high-BW memory banks |
 | **Kernels** | Observation generation (tile-accelerated), damage calculation, scoring |
 | **Pipelines** | Per-tick simulation pipeline (observe → dispatch → collect → resolve → advance) |
 | **Scheduler/Tasks** | Match lifecycle, tournament queue |
-| **Multicore §8.1–§8.7** | Bot dispatch (CORE-RUN), synchronization (BARRIER), shared state locking |
+| **Multicore §8.1** | Full-core dispatch (CORE-RUN), synchronization (BARRIER), shared state locking |
+| **Micro-Cluster §8.8** | Bot dispatch (UCORE-RUN), sandboxing (UCORE-SANDBOX!), budgets (UCORE-BUDGET!) |
 | **Crypto (SHA-3)** | Seed commitment, event hashing, state root, code hashing |
 | **Crypto (CRC)** | Fast checkpoint integrity checks |
 | **TRNG** | Match seed generation (pre-match only) |
 | **Screens/TUI** | Arena viewer, bot status, event log, replay controls |
 | **Files (MP64FS)** | Bot code storage, match receipts, replays |
+| **Socket API (§17)** | TCP control + UDP spectator server |
 
-### Concurrency Model (Current Hardware)
+### Concurrency Model (16-Core Heterogeneous)
 
-KDOS multicore is usable today with 4 major cores:
-- **Dispatch**: `CORE-RUN ( xt core -- )` sends bot XT to a secondary core
-- **Sync**: `BARRIER` / `ALL-CORES-WAIT` synchronizes at tick boundaries
-- **Locking**: `LOCK`/`UNLOCK` for shared buffers; `WITH-LOCK` for RAII style
-- **No memory isolation**: all cores see all RAM; sandbox is software-enforced
-- Arena-specific locks: 4=arena-state, 5=event-log, 6=action-buffer
-  (locks 0–3 and 7 are reserved by KDOS)
+```
+┌─────────────────────────────────────────────────────────┐
+│  Full Cores (0–3)          │  Micro-Clusters (3×4=12)   │
+│                            │                            │
+│  Core 0: Main loop         │  Cluster 0 (cores 4–7):   │
+│    - Tick orchestration    │    Bot 0 → core 4          │
+│    - TUI rendering          │    Bot 1 → core 5          │
+│    - Network server        │    Bot 2 → core 6          │
+│                            │    Bot 3 → core 7          │
+│  Core 1: Tile acceleration │                            │
+│    - Observation gen       │  Cluster 1 (cores 8–11):   │
+│    - B.SUM/B.ADD ops       │    (future: match 2 bots)  │
+│                            │                            │
+│  Core 2: Event processing  │  Cluster 2 (cores 12–15):  │
+│    - Log hash chain        │    (spare / tournament)    │
+│    - Checkpoint gen        │                            │
+│                            │                            │
+│  Core 3: Network I/O       │                            │
+│    - Spectator broadcast   │                            │
+│    - TCP client handling   │                            │
+└─────────────────────────────────────────────────────────┘
+```
 
-See [KDOS-REFERENCE.md](KDOS-REFERENCE.md) for full annotated word list.
+**Dispatch flow per tick:**
+1. Core 0 generates observations (tile-accelerated via HBW)
+2. Core 0 dispatches bot XTs to micro-cores 4–7 via `UCORE-RUN`
+3. Micro-cores execute bots within sandbox + budget limits
+4. Core 0 calls `CLUSTER-WAIT` to collect all results
+5. Core 0 resolves actions sequentially (deterministic order)
+6. Core 2 extends hash chain in parallel
+7. Core 3 broadcasts tick state to spectators
 
-### Micro-Core Dispatch (TBD)
+**Memory isolation:**
+- `UCORE-SANDBOX!` restricts each bot's address range to:
+  - Read: its own observation buffer (64 bytes in HBW)
+  - Write: its own action slot (2 bytes in action buffer)
+  - Read/Write: its scratchpad (`SPAD`, 256 bytes)
+- Access outside sandbox → bus fault → bot gets `STATUS=2` (timeout)
+- Compute budget via `UCORE-BUDGET!` → exceeded → forced WAIT action
 
-The arena will dispatch bot code to micro-cores.  The exact KDOS words
-for this don't exist yet.  When they do, they'll presumably look
-something like the existing `CORE-RUN` / `CORE-WAIT` pattern but with
-the ability to:
+### Lock Assignments
 
-- Select a micro-core specifically (not a major core)
-- Restrict the dispatched code's memory access to a sandbox region
-- Set a compute budget (cycle limit) with automatic timeout
-- Detect whether the dispatched code completed or was killed
-
-**We don't design around specific words here** — just note that this
-capability is needed and will come from KDOS multicore dispatch
-extensions.
+| Lock | Owner | Purpose |
+|------|-------|---------|
+| 0 | KDOS | Dictionary |
+| 1 | KDOS | UART output |
+| 2 | KDOS | Filesystem |
+| 3 | KDOS | Heap allocator |
+| 4 | Arena | Arena state (grid + bot-state during resolve) |
+| 5 | Arena | Event log (append events from any core) |
+| 6 | Arena | Action buffer (bots write, simulator reads) |
+| 7 | KDOS | IPI messaging |
 
 ---
 
-## 3. Arena Game Design
+## 4. Arena Game Design
 
 ### Grid Combat
 
@@ -167,7 +226,7 @@ Exactly one tile — allows tile-accelerated observation generation.
 
 ---
 
-## 4. Determinism and Seed System
+## 5. Determinism and Seed System
 
 ### PRNG: xoshiro256**
 
@@ -208,7 +267,7 @@ SHA-3(match_seed || "xoshiro-init-1") → s[2], s[3]
 
 ---
 
-## 5. Integrity System
+## 6. Integrity System
 
 ### Event Log
 
@@ -253,47 +312,82 @@ all roots match.  Works on-device or externally (Python emulator).
 
 ---
 
-## 6. Bot Sandbox
+## 7. Bot Sandbox
 
-### What a Bot Can Do
+Bots run on **micro-cores** (MP64µ), which are scalar-only — no tile
+engine, no I-cache.  This provides hardware-level enforcement: bots
+cannot execute tile/MEX instructions even if they try.
 
-A bot is a small Forth program that runs on a micro-core.  It receives
-a 64-byte observation, runs its logic, and outputs a 2-byte action.
+### Memory Isolation
 
-The bot has access to a small runtime vocabulary (provided by the
-arena, not BIOS or KDOS):
+The arena uses `UCORE-SANDBOX!` to restrict each micro-core's address
+space before dispatch.  Each bot sees only:
 
-| Word | Effect | Description |
-|------|--------|-------------|
-| OBS@ | ( off -- byte ) | Read observation byte |
-| OBS-HEALTH | ( -- n ) | Self health |
-| OBS-ENERGY | ( -- n ) | Self energy |
-| OBS-CELL | ( dx dy -- cell ) | Local view cell |
-| OBS-RADAR | ( idx -- dist hdg ) | Radar entry |
-| OBS-TICK | ( -- n ) | Current tick |
-| ACT! | ( action param -- ) | Set action |
-| ACT-WAIT | ( -- ) | Do nothing |
-| ACT-MOVE | ( speed -- ) | Move forward |
-| ACT-FIRE | ( power -- ) | Fire projectile |
-| ACT-SHIELD | ( str -- ) | Raise shield |
-| RNG | ( -- n ) | Bot-local PRNG |
+| Region | Access | Size | Content |
+|--------|--------|------|---------|
+| Observation | Read | 64 B | Bot's HBW observation tile |
+| Action slot | Write | 2 B | Action code + parameter |
+| Scratchpad (`SPAD`) | R/W | 256 B | Bot-local working memory |
+
+Access outside the sandbox → bus fault → `STATUS=2` (timeout).
+
+### Compute Budget
+
+`UCORE-BUDGET! ( cycles core -- )` sets a per-dispatch cycle limit.
+If the bot exceeds its budget, the micro-core halts and
+`UCORE-STATUS` returns `2` (timeout).  The arena treats this as WAIT.
+
+Default budget: 4096 cycles per tick.
+
+### Bot Runtime Vocabulary
+
+The arena loads a small vocabulary into each micro-core's scratchpad.
+These words are the **only** callable interface:
+
+| Word | Stack | Description |
+|------|-------|-------------|
+| `OBS@` | `( off -- byte )` | Read observation byte |
+| `OBS-HEALTH` | `( -- n )` | Self health |
+| `OBS-ENERGY` | `( -- n )` | Self energy |
+| `OBS-CELL` | `( dx dy -- cell )` | Local view cell |
+| `OBS-RADAR` | `( idx -- dist hdg )` | Radar entry |
+| `OBS-TICK` | `( -- n )` | Current tick |
+| `ACT!` | `( action param -- )` | Set action |
+| `ACT-WAIT` | `( -- )` | Do nothing |
+| `ACT-MOVE` | `( speed -- )` | Move forward |
+| `ACT-FIRE` | `( power -- )` | Fire projectile |
+| `ACT-SHIELD` | `( str -- )` | Raise shield |
+| `ACT-SCAN` | `( range -- )` | Scan surroundings |
+| `RNG` | `( -- n )` | Bot-local PRNG (deterministic) |
 
 ### What a Bot Cannot Do
 
-- Access any KDOS or BIOS words
-- Access memory outside its sandbox
+- Access any KDOS or BIOS words (not in vocabulary)
+- Access memory outside its sandbox (hardware-enforced)
 - Execute tile/MEX instructions (micro-cores are scalar-only)
-- Load code at runtime
-- Communicate with other bots
+- Load code at runtime (no dictionary access)
+- Communicate with other bots (disjoint sandboxes)
 
 ### Bot Format
 
-TBD — depends on how micro-core code loading works in KDOS.  Likely
-a flat binary with a small header (magic, name, entry offset).
+A bot is a flat subroutine-threaded binary with a small header:
+
+```
++0   magic       4 B    \ 'BOT\0'
++4   name        16 B   \ null-padded ASCII name
++20  version     2 B    \ format version
++22  code_size   2 B    \ bytes of code following header
++24  entry_off   2 B    \ offset to entry word (relative to +32)
++26  reserved    6 B
++32  code[]      ...    \ subroutine-threaded body
+```
+
+The arena computes `SHA-3(code[])` for the code hash stored in bot
+state and match receipts.
 
 ---
 
-## 7. TUI Viewer
+## 8. TUI Viewer
 
 Extends KDOS screen system (reuses SCREENS framework, ANSI primitives):
 
@@ -305,24 +399,20 @@ Extends KDOS screen system (reuses SCREENS framework, ANSI primitives):
 
 ---
 
-## 8. Open Questions / TBD
+## 9. Open Questions
 
-- **Micro-core dispatch words**: What KDOS words will exist for
-  running code on micro-cores with sandboxing and budget limits?
-- **Memory sandboxing**: KDOS has NO per-core memory isolation.
-  All cores share a flat address space.  Protection is convention +
-  spinlocks only.  True bot sandboxing requires either a restricted
-  vocabulary (trust model), a bytecode interpreter with memory
-  validation, or future micro-core HW restrictions.
-- **Bot code format**: How are Forth words compiled for micro-cores?
-  Subroutine-threaded binary?  Behavior graph?
-- **Concurrent matches**: With more micro-cores, can we run multiple
-  matches simultaneously?
-- **Spectator mode**: Stream match state to a remote viewer via NIC
-  data ports?
-- **Tournament system**: See §8.1 below.
+- **Concurrent matches**: Clusters 1–2 are available.  Running two
+  simultaneous matches requires duplicating arena state in separate
+  HBW regions — feasible but adds scheduling complexity.
+- **Bot code loading**: How does the arena get subroutine-threaded
+  binaries onto micro-core memory?  Current plan: load from MP64FS
+  into HBW, then `UCORE-RUN` with entry address.
+- **Elo rating persistence**: Store ratings in MP64FS between sessions?
+  Or just keep in RAM for the current tournament?
+- **Cross-device tournaments**: CHALLENGE protocol in `net.f` is
+  defined but untested.  Need handshake + bot transfer protocol.
 
-### 8.1 Tournament Configuration
+### 9.1 Tournament Configuration
 
 Tournament styles are a compile-time or pre-match configuration.
 The arena stores a `TOURNAMENT-CFG` structure:
@@ -372,20 +462,20 @@ approximation feasible.
 
 ---
 
-## 9. What Can Be Built Now
+## 10. File Layout
 
-Even without micro-core support, the following can be prototyped
-using the current emulator + KDOS:
+```
+world-secure/
+├── KDOS-REFERENCE.md       \ Annotated KDOS word reference
+└── Codefuse Arena/
+    ├── ARCHITECTURE.md     \ This document
+    ├── PROTOCOL.md         \ Binary network protocol spec
+    ├── arena.f             \ Core simulation engine
+    ├── net.f               \ TCP control + UDP spectator server
+    ├── tui.f               \ Extended TUI screens
+    └── replay.f            \ Match replay system
+```
 
-1. **World simulation** — grid, bots, tick loop, PRNG, all on major core
-2. **Observation generation** — tile-accelerated with existing buffer ops
-3. **Event log and checkpoints** — KDOS buffers + SHA-3/CRC
-4. **Seed commit/reveal** — TRNG + SHA-3 words already exist
-5. **Match receipt generation** — SHA-3 hashing of state
-6. **TUI viewer** — existing SCREENS framework
-7. **Simulated bots** — run bot logic as regular Forth words on the
-   main core (not sandboxed, not on micro-cores) as stand-ins until
-   micro-core dispatch exists
+Load order: `arena.f` → `tui.f` → `net.f` → `replay.f`
 
-This gives us the full game loop and integrity system testable today,
-with micro-core sandboxing as a drop-in upgrade later.
+All files are KDOS Forth — loaded via `FSLOAD` on a full core.
