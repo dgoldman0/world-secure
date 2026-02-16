@@ -94,8 +94,7 @@ VARIABLE net-listener          \ listener socket descriptor
 VARIABLE net-seq               \ outgoing sequence counter
 VARIABLE client-count          \ active clients
 VARIABLE spec-enabled          \ spectator broadcast flag
-VARIABLE match-id-store        \ 8 bytes
-CREATE   match-id  8 ALLOT     \ current match ID
+CREATE   match-id  16 ALLOT    \ current match ID (16 bytes for 2× 8-byte stores)
 VARIABLE bot-count             \ registered bots
 VARIABLE uptime-start          \ CYCLES at server start
 VARIABLE matches-run           \ total matches completed
@@ -533,8 +532,8 @@ VARIABLE spec-udp-sd            \ UDP socket for broadcast
   match-id R@ 8 CMOVE               \ +0: match_id
   match-tick @ R@ 8 + W!            \ +8: tick
   ALIVE-COUNT  R@ 10 + C!           \ +10: alive
-  arena-grid B.DATA  R@ 11 + 1024 CMOVE   \ +11: grid
-  bot-state  B.DATA  R@ 1035 + 64 CMOVE   \ +1035: bot-state
+  GRID-DATA  R@ 11 + 1024 CMOVE   \ +11: grid
+  BOTS-DATA  R@ 1035 + 64 CMOVE   \ +1035: bot-state
   R> DROP
   \ Send to broadcast (255.255.255.255) on spec port
   \ Using UDP-SEND: ( dst-ip dst-port src-port buf len -- )
@@ -583,18 +582,26 @@ VARIABLE spec-udp-sd            \ UDP socket for broadcast
 : NET-ACCEPT-CHECK  ( -- )
   \ Try to accept a new connection on the listener
   client-count @ MAX-CLIENTS >= IF EXIT THEN
-  net-listener @ ACCEPT          \ ( sd' | 0 )
-  DUP 0= IF DROP EXIT THEN
-  \ New connection — don't register yet, wait for HELLO
-  \ The dispatch loop will handle HELLO → client registration
-  DISPATCH-MSG
+  net-listener @ DUP SOCKET-READY? IF
+    ACCEPT          \ ( sd' | 0 )
+    DUP 0= IF DROP EXIT THEN
+    \ New connection — don't register yet, wait for HELLO
+    \ The dispatch loop will handle HELLO → client registration
+    DISPATCH-MSG
+  ELSE
+    DROP
+  THEN ;
 ;
 
 : NET-POLL-CLIENTS  ( -- )
   \ Poll each connected client for incoming data
   MAX-CLIENTS 0 DO
     I CL-STATE@ CL-FREE <> IF
-      I CL-SD@ DISPATCH-MSG
+      I CL-SD@ DUP SOCKET-READY? IF
+        DISPATCH-MSG
+      ELSE
+        DROP
+      THEN
     THEN
   LOOP ;
 

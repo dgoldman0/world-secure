@@ -15,13 +15,13 @@
 
 : GCW-LOAD  ( -- )
   CR ." [GCW] Loading Geochunk Worlds..." CR
-  S" world.f"      FSLOAD  CR ." [GCW]  world.f      loaded"
-  S" recipe.f"     FSLOAD  CR ." [GCW]  recipe.f     loaded"
-  S" validate.f"   FSLOAD  CR ." [GCW]  validate.f   loaded"
-  S" provenance.f" FSLOAD  CR ." [GCW]  provenance.f loaded"
-  S" govern.f"     FSLOAD  CR ." [GCW]  govern.f     loaded"
-  S" tui.f"        FSLOAD  CR ." [GCW]  tui.f        loaded"
-  S" net.f"        FSLOAD  CR ." [GCW]  net.f        loaded"
+  S" world.f"      LOAD  CR ." [GCW]  world.f      loaded"
+  S" recipe.f"     LOAD  CR ." [GCW]  recipe.f     loaded"
+  S" validate.f"   LOAD  CR ." [GCW]  validate.f   loaded"
+  S" provenance.f" LOAD  CR ." [GCW]  provenance.f loaded"
+  S" govern.f"     LOAD  CR ." [GCW]  govern.f     loaded"
+  S" tui.f"        LOAD  CR ." [GCW]  tui.f        loaded"
+  S" net.f"        LOAD  CR ." [GCW]  net.f        loaded"
   CR ." [GCW] All modules loaded." CR ;
 
 \ ------------------------------------------------------------
@@ -59,7 +59,7 @@ VARIABLE gcw-quit  0 gcw-quit !
 
 : STAGE-PROVENANCE-TICK  ( -- )
   world-tick @ CHECKPOINT? IF
-    MAKE-CHECKPOINT
+    CHECKPOINT
   THEN ;
 
 : STAGE-RENDER  ( -- )
@@ -67,17 +67,16 @@ VARIABLE gcw-quit  0 gcw-quit !
 
 \ Create pipeline for world tick
 6 PIPELINE gcw-pipeline
-' STAGE-INPUT         0 gcw-pipeline PIPELINE-STAGE!
-' STAGE-PLAYER-TICK   1 gcw-pipeline PIPELINE-STAGE!
-' STAGE-ECON-TICK     2 gcw-pipeline PIPELINE-STAGE!
-' STAGE-NET-TICK      3 gcw-pipeline PIPELINE-STAGE!
-' STAGE-PROVENANCE-TICK 4 gcw-pipeline PIPELINE-STAGE!
-' STAGE-RENDER        5 gcw-pipeline PIPELINE-STAGE!
+' STAGE-INPUT         0 gcw-pipeline P.ADD
+' STAGE-PLAYER-TICK   1 gcw-pipeline P.ADD
+' STAGE-ECON-TICK     2 gcw-pipeline P.ADD
+' STAGE-NET-TICK      3 gcw-pipeline P.ADD
+' STAGE-PROVENANCE-TICK 4 gcw-pipeline P.ADD
+' STAGE-RENDER        5 gcw-pipeline P.ADD
 
 \ Execute one full world tick
 : GCW-TICK  ( -- )
-  gcw-pipeline PIPELINE-RUN
-  1 world-tick +! ;
+  gcw-pipeline P.RUN ;
 
 \ ------------------------------------------------------------
 \ §3  Micro-Core Dispatch
@@ -113,10 +112,10 @@ VARIABLE gcw-quit  0 gcw-quit !
   CR
   WORLD-INIT
   VALIDATE-INIT
-  LEDGER-INIT
+  LEDGER-RESET
   CAP-INIT
   ECON-INIT
-  RCP-INIT
+  RCP-CLEAR
   0 gcw-quit !
   0 gcw-screen !
   CR ." [GCW] Systems initialised." CR ;
@@ -128,9 +127,9 @@ VARIABLE gcw-quit  0 gcw-quit !
 : GCW-DEMO  ( -- )
   GCW-INIT
   CR ." [GCW] Seeding origin chunk..." CR
-  12345 WORLD-SEED
+  WORLD-SEED
   CR ." [GCW] Spawning player 0..." CR
-  0 PLAYER-SPAWN
+  PLAYER-SPAWN DROP
   0 current-player !
   \ Generate initial chunk with cave automata
   RC-CAVE RCP-CLASS!
@@ -157,11 +156,9 @@ VARIABLE gcw-quit  0 gcw-quit !
 
 : GCW-START  ( -- )
   GCW-INIT
-  12345 WORLD-SEED
-  0 PLAYER-SPAWN
+  WORLD-SEED
+  PLAYER-SPAWN DROP
   0 current-player !
-  \ Setup micro-cores
-  GCW-SETUP-UCORES
   \ Start networking
   GCW-NET-START
   CR ." [GCW] Server mode active on TCP 7770 / UDP 7771" CR

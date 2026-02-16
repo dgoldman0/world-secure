@@ -1328,6 +1328,6 @@ CREATE leaderboard  256 ALLOT
 CR ." World-Secure arena loaded.  Type ARENA-HELP for commands." CR
 
 \ Load additional modules
-S" tui.f" FSLOAD
-S" net.f" FSLOAD
-S" replay.f" FSLOAD
+S" tui.f" LOAD
+S" net.f" LOAD
+S" replay.f" LOAD

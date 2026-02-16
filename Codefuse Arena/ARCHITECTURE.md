@@ -82,18 +82,20 @@ The arena is a KDOS application — a set of Forth words loaded from
 ┌─────────────────────────────────────────────────────────┐
 │  Full Cores (0–3)          │  Micro-Clusters (3×4=12)   │
 │                            │                            │
-│  Core 0: Main loop         │  Cluster 0 (cores 4–7):   │
-│    - Tick orchestration    │    Bot 0 → core 4          │
-│    - TUI rendering          │    Bot 1 → core 5          │
-│    - Network server        │    Bot 2 → core 6          │
+│  Core 0: Reserved          │  Cluster 0 (cores 4–7):   │
+│    (BIOS/KDOS/system)      │    Bot 0 → core 4          │
+│                            │    Bot 1 → core 5          │
+│                            │    Bot 2 → core 6          │
 │                            │    Bot 3 → core 7          │
-│  Core 1: Tile acceleration │                            │
-│    - Observation gen       │  Cluster 1 (cores 8–11):   │
-│    - B.SUM/B.ADD ops       │    (future: match 2 bots)  │
+│  Core 1: Main loop         │                            │
+│    - Tick orchestration    │  Cluster 1 (cores 8–11):   │
+│    - TUI rendering         │    (future: match 2 bots)  │
+│    - Match lifecycle       │                            │
 │                            │                            │
-│  Core 2: Event processing  │  Cluster 2 (cores 12–15):  │
-│    - Log hash chain        │    (spare / tournament)    │
-│    - Checkpoint gen        │                            │
+│  Core 2: Tile acceleration │  Cluster 2 (cores 12–15):  │
+│    - Observation gen       │    (spare / tournament)    │
+│    - B.SUM/B.ADD ops       │                            │
+│    - Event log hashing     │                            │
 │                            │                            │
 │  Core 3: Network I/O       │                            │
 │    - Spectator broadcast   │                            │
@@ -102,11 +104,11 @@ The arena is a KDOS application — a set of Forth words loaded from
 ```
 
 **Dispatch flow per tick:**
-1. Core 0 generates observations (tile-accelerated via HBW)
-2. Core 0 dispatches bot XTs to micro-cores 4–7 via `UCORE-RUN`
+1. Core 2 generates observations (tile-accelerated via HBW)
+2. Core 1 dispatches bot XTs to micro-cores 4–7 via `UCORE-RUN`
 3. Micro-cores execute bots within sandbox + budget limits
-4. Core 0 calls `CLUSTER-WAIT` to collect all results
-5. Core 0 resolves actions sequentially (deterministic order)
+4. Core 1 calls `CLUSTER-WAIT` to collect all results
+5. Core 1 resolves actions sequentially (deterministic order)
 6. Core 2 extends hash chain in parallel
 7. Core 3 broadcasts tick state to spectators
 

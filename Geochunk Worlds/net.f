@@ -382,15 +382,19 @@ VARIABLE gcw-udp-count  0 gcw-udp-count !
 \ Accept new connections
 : GCW-NET-ACCEPT  ( -- )
   gcw-client-count @ MAX-PLAYERS >= IF EXIT THEN
-  gcw-listener @ ACCEPT DUP 0= IF DROP EXIT THEN
-  GCL-FIND-FREE DUP -1 = IF
-    DROP CLOSE EXIT    \ no free slot
-  THEN
-  >R
-  R@ GCL-SOCKET!
-  GCL-CONNECTED R@ GCL-STATE!
-  1 gcw-client-count +!
-  R> DROP ;
+  gcw-listener @ DUP SOCKET-READY? IF
+    ACCEPT DUP 0= IF DROP EXIT THEN
+    GCL-FIND-FREE DUP -1 = IF
+      DROP CLOSE EXIT    \ no free slot
+    THEN
+    >R
+    R@ GCL-SOCKET!
+    GCL-CONNECTED R@ GCL-STATE!
+    1 gcw-client-count +!
+    R> DROP
+  ELSE
+    DROP
+  THEN ;
 
 \ Process one incoming message from a client
 : GCW-PROCESS-MSG  ( client-idx -- )
@@ -437,9 +441,9 @@ VARIABLE gcw-udp-count  0 gcw-udp-count !
   GCW-NET-ACCEPT
   MAX-PLAYERS 0 DO
     I GCL-STATE@ GCL-FREE <> IF
-      \ TODO: non-blocking check for data available on socket
-      \ For prototype: try read with timeout
-      I GCW-PROCESS-MSG
+      I GCL-SOCKET@ SOCKET-READY? IF
+        I GCW-PROCESS-MSG
+      THEN
     THEN
   LOOP
   \ Periodic UDP broadcast (every 4 ticks)

@@ -221,7 +221,7 @@ VARIABLE ff-qtail
     DUP 0> IF       \ north: (x, y-1)
       OVER OVER 1-
       2DUP FF-VISITED? 0= IF
-        2DUP 0 3 PICK CELL-MAT@ MAT-VOID <> IF
+        2DUP 0 R@ CELL-MAT@ MAT-VOID <> IF
           2DUP FF-MARK  2DUP FF-ENQUEUE
         THEN
       THEN
@@ -230,7 +230,7 @@ VARIABLE ff-qtail
     DUP CHUNK-H 1- < IF  \ south: (x, y+1)
       OVER OVER 1+
       2DUP FF-VISITED? 0= IF
-        2DUP 0 3 PICK CELL-MAT@ MAT-VOID <> IF
+        2DUP 0 R@ CELL-MAT@ MAT-VOID <> IF
           2DUP FF-MARK  2DUP FF-ENQUEUE
         THEN
       THEN
@@ -239,7 +239,7 @@ VARIABLE ff-qtail
     OVER 0> IF       \ west: (x-1, y)
       OVER 1- OVER
       2DUP FF-VISITED? 0= IF
-        2DUP 0 3 PICK CELL-MAT@ MAT-VOID <> IF
+        2DUP 0 R@ CELL-MAT@ MAT-VOID <> IF
           2DUP FF-MARK  2DUP FF-ENQUEUE
         THEN
       THEN
@@ -248,7 +248,7 @@ VARIABLE ff-qtail
     OVER CHUNK-W 1- < IF  \ east: (x+1, y)
       OVER 1+ OVER
       2DUP FF-VISITED? 0= IF
-        2DUP 0 3 PICK CELL-MAT@ MAT-VOID <> IF
+        2DUP 0 R@ CELL-MAT@ MAT-VOID <> IF
           2DUP FF-MARK  2DUP FF-ENQUEUE
         THEN
       THEN

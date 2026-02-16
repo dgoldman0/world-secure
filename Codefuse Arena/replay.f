@@ -253,9 +253,15 @@ CREATE vc-tmp 32 ALLOT
     1 OF ." step" ENDOF
     2 OF ." running" ENDOF
   ENDCASE CR
-  ." Tick: " replay-tick @ . ." / " RECEIPT-TICKS . CR
+  " Tick: " replay-tick @ . ." / " RECEIPT-TICKS . CR
   ." Speed: " replay-speed @ . ." ticks/frame" CR
   ." Verified: " replay-verified @ IF ." YES" ELSE ." NO" THEN CR ;
+
+\ ============================================================
+\ Comparison operator (KDOS now provides this)
+\ ============================================================
+
+: 0>=  ( x -- flag )  0< 0= ;
 
 CR ." Replay module loaded." CR
 

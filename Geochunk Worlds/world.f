@@ -540,9 +540,9 @@ VARIABLE cache-lru-counter  0 cache-lru-counter !
 18 CONSTANT PL.INVENTORY    \ 4 bytes bitfield
 22 CONSTANT PL.RECIPES      \ u16 bitfield
 24 CONSTANT PL.BUILD-E      \ u16 build energy
-26 CONSTANT PL.SCORE        \ u32 accumulated value
-30 CONSTANT PL.STATUS       \ u8
-31 CONSTANT PL.RESERVED     \ u8
+26 CONSTANT PL.SCORE        \ u16 accumulated value (max 65535)
+28 CONSTANT PL.STATUS       \ u8
+29 CONSTANT PL.RESERVED     \ 3 bytes pad
 
 : PLAYER-ADDR  ( p# -- addr )  PLAYER-REC * player-table + ;
 
@@ -555,7 +555,7 @@ VARIABLE cache-lru-counter  0 cache-lru-counter !
 : PL-HEADING@  ( p# -- h )       PLAYER-ADDR PL.HEADING + C@ ;
 : PL-HEALTH@   ( p# -- hp )      PLAYER-ADDR PL.HEALTH + C@ ;
 : PL-ENERGY@   ( p# -- e )       PLAYER-ADDR PL.ENERGY + C@ ;
-: PL-SCORE@    ( p# -- sc )      PLAYER-ADDR PL.SCORE + @ ;
+: PL-SCORE@    ( p# -- sc )      PLAYER-ADDR PL.SCORE + W@ ;
 : PL-STATUS@   ( p# -- st )      PLAYER-ADDR PL.STATUS + C@ ;
 : PL-BUILD-E@  ( p# -- e )       PLAYER-ADDR PL.BUILD-E + W@ ;
 : PL-RECIPES@  ( p# -- bits )    PLAYER-ADDR PL.RECIPES + W@ ;
@@ -570,7 +570,7 @@ VARIABLE cache-lru-counter  0 cache-lru-counter !
 : PL-ENERGY!   ( e p# -- )       PLAYER-ADDR PL.ENERGY + C! ;
 : PL-STATUS!   ( st p# -- )      PLAYER-ADDR PL.STATUS + C! ;
 : PL-BUILD-E!  ( e p# -- )       PLAYER-ADDR PL.BUILD-E + W! ;
-: PL-SCORE!    ( sc p# -- )      PLAYER-ADDR PL.SCORE + ! ;
+: PL-SCORE!    ( sc p# -- )      PLAYER-ADDR PL.SCORE + W! ;
 
 : PLAYER-INIT  ( p# -- )
   DUP PLAYER-ADDR PLAYER-REC ERASE

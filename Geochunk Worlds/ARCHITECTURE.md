@@ -71,24 +71,24 @@ MP64µ micro-cores.
 ┌──────────────────────────────────────────────────────────┐
 │  Full Cores (0–3)           │  Micro-Clusters (3×4=12)   │
 │                             │                            │
-│  Core 0: Main loop          │  Cluster 0 (cores 4–7):   │
-│    - World tick              │    Recipe execution        │
-│    - Player interaction     │    (4 parallel generators)  │
+│  Core 0: Reserved           │  Cluster 0 (cores 4–7):   │
+│    (BIOS/KDOS/system)       │    Recipe execution        │
+│                             │    (4 parallel generators)  │
+│                             │                            │
+│  Core 1: Main loop          │  Cluster 1 (cores 8–11):   │
+│    - World tick             │    Constraint checking     │
+│    - Player interaction     │    (4 parallel validators)  │
 │    - TUI rendering          │                            │
-│                             │  Cluster 1 (cores 8–11):   │
-│  Core 1: Chunk compiler     │    Constraint checking     │
-│    - Validation pipeline    │    (4 parallel validators)  │
-│    - Canonicalization       │                            │
-│    - LOD generation         │  Cluster 2 (cores 12–15):  │
-│                             │    Background tasks:       │
-│  Core 2: World services     │    - Nav mesh generation   │
-│    - Chunk registry         │    - Boundary matching     │
-│    - Provenance chain       │    - Collision geometry    │
-│    - Checkpoint/commit      │    - Flow simulation       │
+│                             │                            │
+│  Core 2: Tile acceleration  │  Cluster 2 (cores 12–15):  │
+│    - Validation (B.SUM)     │    Background tasks:       │
+│    - Chunk operations       │    - Economy updates       │
+│    - Provenance hashing     │    - Checkpoint generation │
+│                             │    - Ledger operations     │
 │                             │                            │
 │  Core 3: Network I/O        │                            │
 │    - MMO sync               │                            │
-│    - Chunk exchange          │                            │
+│    - Chunk exchange         │                            │
 │    - Player broadcast       │                            │
 └──────────────────────────────────────────────────────────┘
 ```
